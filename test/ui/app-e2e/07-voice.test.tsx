@@ -26,9 +26,18 @@ test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     const microphones = spyOn(localVoice, "listVoiceInputDevices").mockResolvedValue([
       { index: 2, name: "Fixture Microphone" },
     ]);
+    const outputs = spyOn(localVoice, "listVoiceOutputDevices").mockResolvedValue([
+      { name: "MacBook Pro Speakers", isDefault: true },
+      { name: "Studio Headphones", isDefault: false },
+    ]);
     let turns: localVoice.VoiceTurns | undefined;
     const micReady = Promise.withResolvers<void>();
     const livePlayback = mock((_value: Parameters<localVoice.VoiceControls["setPlayback"]>[0]) => {});
+    const liveModel = mock(async (_modelPath: string) => {});
+    const liveThreshold = mock((_threshold: number) => {});
+    const liveBargeIn = mock((_enabled: boolean) => {});
+    const liveTranscript = mock((_settings: Parameters<localVoice.VoiceControls["setTranscript"]>[0]) => {});
+    const liveSttOptions = mock((_options: Parameters<localVoice.VoiceControls["setSttOptions"]>[0]) => {});
     const spoken: string[] = [];
     const faults: string[] = [];
     const playbackStopped = Promise.withResolvers<boolean>();
@@ -59,6 +68,11 @@ test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
         setSpokenReplies: (value) => turns?.setSpokenReplies(value),
         followReply: (follow) => turns?.followReply(follow),
         setPlayback: livePlayback,
+        setModel: liveModel,
+        setThreshold: liveThreshold,
+        setBargeIn: liveBargeIn,
+        setTranscript: liveTranscript,
+        setSttOptions: liveSttOptions,
         setPreviewing: async () => {},
       });
       io.inputLevel?.(200);
@@ -136,6 +150,17 @@ test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
         app.renderOnce();
         expect(app.captureCharFrame()).toContain("TTS: Qwen3-TTS 1.7B CustomVoice");
       });
+      await submitPrompt(app, "/voice output");
+      await waitFor(() => {
+        app.renderOnce();
+        expect(app.captureCharFrame()).toContain("Studio Headphones");
+      });
+      app.mockInput.pressArrow("down");
+      app.mockInput.pressArrow("down");
+      app.mockInput.pressEnter();
+      await waitFor(() =>
+        expect(livePlayback).toHaveBeenLastCalledWith(expect.objectContaining({ outputDevice: "Studio Headphones" })),
+      );
       await submitPrompt(app, "/voice models");
       await waitFor(() => {
         app.renderOnce();
@@ -146,9 +171,15 @@ test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
       app.mockInput.pressEnter();
       await waitFor(() => {
         app.renderOnce();
-        expect(app.captureCharFrame()).toContain("STT: First recognizer");
-        expect(app.captureCharFrame()).toContain("Second recognizer (next activation)");
+        expect(liveModel).toHaveBeenCalledWith(nextModel);
+        expect(app.captureCharFrame()).toContain("STT: Second recognizer");
       });
+      await submitPrompt(app, "/voice sensitivity -45");
+      await waitFor(() => expect(liveThreshold).toHaveBeenLastCalledWith(localVoice.voiceThresholdFromDb(-45)));
+      await submitPrompt(app, "/voice barge-in off");
+      await waitFor(() => expect(liveBargeIn).toHaveBeenLastCalledWith(false));
+      await submitPrompt(app, "/voice barge-in on");
+      await waitFor(() => expect(liveBargeIn).toHaveBeenLastCalledWith(true));
       expect(capture).toHaveBeenCalledTimes(1);
       const target = capture.mock.calls[0]![1].captureTarget!;
       await submitPrompt(app, "/voice design");
@@ -364,13 +395,14 @@ test.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
       await submitPrompt(app, "/voice off");
       await waitFor(() => {
         app.renderOnce();
-        expect(app.captureCharFrame()).not.toContain("STT: First recognizer");
+        expect(app.captureCharFrame()).not.toContain("STT: Second recognizer");
         expect(app.captureCharFrame()).not.toContain("TTS: Qwen3-TTS");
       });
     } finally {
       micReady.resolve();
       app.renderer.destroy();
       capture.mockRestore();
+      outputs.mockRestore();
       microphones.mockRestore();
       models.mockRestore();
     }

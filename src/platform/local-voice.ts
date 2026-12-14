@@ -13,7 +13,7 @@ import {
   findQwenPython,
   nativeVoicePlayer,
   startQwenPlayback,
-  qwenModel,
+  ttsModel,
   requireVoiceMediaTool,
   VoiceSetupError,
   type QwenVoice,
@@ -21,7 +21,8 @@ import {
   type QwenSpeechProgress,
 } from "./voice-qwen";
 import { startLiveRecognition, type LiveRecognition } from "./voice-live-stt";
-import { voiceRecognizer } from "./voice-models";
+import { voiceRecognizer, type VoiceRecognizer } from "./voice-models";
+import { cohereDefaults, whisperDefaults, type VoiceSttModelOptions } from "./voice-stt-options";
 
 const rovoSherpa =
   "/Applications/Rovo.app/Contents/Resources/app.asar.unpacked/native/voice/runtime/bin/sherpa-onnx-offline";
@@ -70,6 +71,62 @@ export async function listVoiceInputDevices(signal: AbortSignal): Promise<VoiceI
   return devices;
 }
 
+export interface VoiceOutputDevice {
+  readonly name: string;
+  readonly isDefault: boolean;
+}
+
+export function parseVoiceOutputDevices(jsonText: string): VoiceOutputDevice[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return [];
+  }
+  const sections =
+    parsed && typeof parsed === "object" && "SPAudioDataType" in parsed && Array.isArray(parsed.SPAudioDataType)
+      ? parsed.SPAudioDataType
+      : [];
+  const seen = new Set<string>();
+  const devices: VoiceOutputDevice[] = [];
+  for (const section of sections) {
+    if (!section || typeof section !== "object" || !("_items" in section) || !Array.isArray(section._items)) continue;
+    for (const item of section._items) {
+      if (!item || typeof item !== "object") continue;
+      const record = item as {
+        _name?: unknown;
+        coreaudio_device_output?: unknown;
+        coreaudio_default_audio_output_device?: unknown;
+      };
+      const name = typeof record._name === "string" ? record._name.trim() : "";
+      const outputs = typeof record.coreaudio_device_output === "number" ? record.coreaudio_device_output : 0;
+      if (!name || outputs <= 0 || seen.has(name)) continue;
+      seen.add(name);
+      devices.push({
+        name,
+        isDefault: record.coreaudio_default_audio_output_device === "spaudio_yes",
+      });
+    }
+  }
+  return devices;
+}
+
+export async function listVoiceOutputDevices(signal: AbortSignal): Promise<VoiceOutputDevice[]> {
+  if (process.platform !== "darwin") throw new Error("Audio output device listing requires macOS."); // effect-shape-allow: platform adapter validates OS support.
+  const child = Bun.spawn(["/usr/sbin/system_profiler", "SPAudioDataType", "-json"], {
+    stdout: "pipe",
+    stderr: "ignore",
+    signal,
+  });
+  const output = await new Response(child.stdout).text();
+  const code = await child.exited;
+  signal.throwIfAborted();
+  if (code !== 0) throw new Error(`Could not list macOS audio output devices (exit ${code}).`); // effect-shape-allow: report system_profiler failure.
+  const devices = parseVoiceOutputDevices(output);
+  if (!devices.length) throw new Error("No macOS audio output devices were found."); // effect-shape-allow: surface empty output list.
+  return devices;
+}
+
 export class UtteranceDetector {
   #tail = Buffer.alloc(0);
   #frames: Buffer[] = [];
@@ -81,14 +138,22 @@ export class UtteranceDetector {
   #peakRms = 0;
 
   constructor(
-    private readonly threshold: number,
+    private threshold: number,
     private readonly onset: (prefix: readonly Buffer[]) => void,
     private readonly utterance: (pcm: Buffer, truncated: boolean) => void,
     private readonly meter?: (rms: number) => void,
     private readonly begin?: () => void,
-    private readonly pauseFrames = voiceTurnPause.default / frameMs,
+    private pauseFrames = voiceTurnPause.default / frameMs,
     private readonly frame?: (pcm: Buffer) => void,
   ) {}
+
+  setThreshold(threshold: number): void {
+    this.threshold = threshold;
+  }
+
+  setPauseMs(pauseMs?: number): void {
+    this.pauseFrames = Math.round((validVoiceTurnPause(pauseMs) ? pauseMs : voiceTurnPause.default) / frameMs);
+  }
 
   push(chunk: Uint8Array): void {
     const data = Buffer.concat([this.#tail, chunk]);
@@ -207,11 +272,77 @@ type VoiceWork = { revision: number } & (
   | { follow: FollowReply }
 );
 
+export function isSherpaWhisperArgs(args: readonly string[]): boolean {
+  return args.some((arg) => arg.startsWith("--whisper-"));
+}
+
+export function buildMlxSttOptions(
+  recognizer: Extract<VoiceRecognizer, { backend: "mlx" }>,
+  sttOptions: VoiceSttModelOptions,
+  mode: "plain" | "saa" | "rich" = "plain",
+  streaming = false,
+): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    ...(!streaming && recognizer.modelType !== "whisper" ? { max_tokens: 512 } : {}),
+    ...recognizer.generateOptions,
+  };
+  if (recognizer.modelType === "cohere_asr_v2") {
+    base.transcript_mode = sttOptions.cohereMode ?? cohereDefaults.mode;
+    base.language = sttOptions.cohereLanguage ?? cohereDefaults.language;
+  } else if (recognizer.modelType === "nemotron_asr") {
+    if (sttOptions.nemotronAsrLanguage) base.language = sttOptions.nemotronAsrLanguage;
+    if (sttOptions.nemotronAsrContextSize) base.att_context_size = [...sttOptions.nemotronAsrContextSize];
+    else if (sttOptions.nemotronAsrDelayMs !== undefined) base.transcription_delay_ms = sttOptions.nemotronAsrDelayMs;
+  } else if (recognizer.modelType === "voxtral_realtime") {
+    if (sttOptions.voxtralDelayMs !== undefined) base.transcription_delay_ms = sttOptions.voxtralDelayMs;
+  } else if (recognizer.modelType === "whisper") {
+    base.task = "transcribe";
+    if (sttOptions.whisperLanguage && sttOptions.whisperLanguage !== "auto") base.language = sttOptions.whisperLanguage;
+    if (streaming) base.frame_threshold = sttOptions.whisperFrameThreshold ?? whisperDefaults.frameThreshold;
+    if (sttOptions.whisperPrompt?.trim()) base.initial_prompt = sttOptions.whisperPrompt.trim();
+    if (sttOptions.whisperHotwords?.length) base.hotwords = [...sttOptions.whisperHotwords];
+  } else if (recognizer.modelType === "nemotron_transcribe") {
+    if (mode !== "plain") base.task = mode;
+    if (sttOptions.nemotronTranscribeLanguage && sttOptions.nemotronTranscribeLanguage !== "auto") {
+      base.language = sttOptions.nemotronTranscribeLanguage;
+    }
+    if (sttOptions.nemotronTranscribePrompt?.trim()) base.system_prompt = sttOptions.nemotronTranscribePrompt.trim();
+    if (sttOptions.nemotronTranscribeHotwords?.length) base.hotwords = [...sttOptions.nemotronTranscribeHotwords];
+    if (sttOptions.nemotronTranscribeSpeculative) base.speculative = true;
+  }
+  return base;
+}
+
+export function buildSherpaSttArgs(
+  args: readonly string[],
+  sttOptions: VoiceSttModelOptions,
+  hotwordsFile?: string,
+): string[] {
+  const result = [...args];
+  if (isSherpaWhisperArgs(args)) {
+    if (!result.some((arg) => arg.startsWith("--whisper-task="))) result.push("--whisper-task=transcribe");
+    if (sttOptions.whisperLanguage && sttOptions.whisperLanguage !== "auto") {
+      result.push(`--whisper-language=${sttOptions.whisperLanguage}`);
+    }
+    return result;
+  }
+  const hasHotwords = Boolean(hotwordsFile && sttOptions.parakeetHotwords?.length);
+  const decoding = hasHotwords ? "modified_beam_search" : (sttOptions.parakeetDecoding ?? "greedy_search");
+  if (decoding !== "greedy_search") result.push(`--decoding-method=${decoding}`);
+  if (hasHotwords && hotwordsFile) result.push(`--hotwords-file=${hotwordsFile}`);
+  return result;
+}
+
 export interface VoiceControls {
   setMuted(muted: boolean): void;
   setSpokenReplies(enabled: boolean): void;
   followReply(follow: FollowReply): void;
   setPlayback(options: QwenVoice): void;
+  setModel(modelPath: string): Promise<void>;
+  setThreshold(threshold: number): void;
+  setBargeIn(enabled: boolean): void;
+  setTranscript(settings: VoiceTranscriptSettings): void;
+  setSttOptions(options: VoiceSttModelOptions): void;
   setPreviewing(active: boolean): Promise<void>;
 }
 
@@ -233,8 +364,12 @@ export class VoiceTurns {
 
   constructor(
     private readonly io: TurnIO,
-    private readonly bargeIn = true,
+    private bargeIn = true,
   ) {}
+
+  setBargeIn(enabled: boolean): void {
+    this.bargeIn = enabled;
+  }
 
   onset(): boolean {
     if (this.#muted) return false;
@@ -581,6 +716,8 @@ export function createVoiceCapture(options: {
     },
     flush: () => detector.flush(),
     drain: () => dictation,
+    setThreshold: (threshold: number) => detector.setThreshold(threshold),
+    setPauseMs: (pauseMs?: number) => detector.setPauseMs(pauseMs),
     reset() {
       detector.reset();
       targetVersion++;
@@ -628,6 +765,7 @@ export interface LocalVoiceOptions {
   readonly spokenReplies?: boolean;
   readonly playback: QwenVoice;
   readonly transcript?: VoiceTranscriptSettings;
+  readonly sttOptions?: VoiceSttModelOptions;
 }
 
 const mlxTranscription = `
@@ -635,10 +773,9 @@ import contextlib, json, sys
 with contextlib.redirect_stdout(sys.stderr):
     from mlx_audio.stt import load
     model = load(sys.argv[1], strict=True)
-    mode = sys.argv[3]
-    options = {"task": mode} if mode != "plain" else {}
-    result = model.generate(sys.argv[2], max_tokens=512, **options)
-    segments = getattr(result, "segments", None) if mode == "saa" else None
+    options = json.loads(sys.argv[3])
+    result = model.generate(sys.argv[2], **options)
+    segments = getattr(result, "segments", None) if options.get("task") == "saa" else None
 print(json.dumps({"text": result.text, "segments": segments}))
 `;
 
@@ -667,7 +804,7 @@ export async function runLocalVoice(
   if (process.platform !== "darwin") throw new Error("Local voice requires macOS."); // effect-shape-allow: platform adapter reports unsupported audio capture to its Promise caller.
   const recognizer = await voiceRecognizer(options.model);
   if (!recognizer) throw new Error("The voice model is missing required files."); // effect-shape-allow: platform adapter validates model files before spawning.
-  const selected = recognizer;
+  let selected = recognizer;
   const sherpa = options.sherpa ?? Bun.which("sherpa-onnx-offline") ?? rovoSherpa;
   if (selected.backend === "sherpa" && !Bun.which(sherpa))
     // effect-shape-allow: platform adapter reports missing recognizer dependencies.
@@ -679,7 +816,12 @@ export async function runLocalVoice(
     );
   const ffmpeg = requireVoiceMediaTool("ffmpeg");
   const player = nativeVoicePlayer;
-  const python = await findQwenPython(signal);
+  const python = await findQwenPython(
+    signal,
+    selected.backend === "mlx" ? selected.modelType : undefined,
+    options.spokenReplies === false ? undefined : options.playback.engine,
+    options.spokenReplies === false ? undefined : options.playback.speaker,
+  );
   let micIndex: number | undefined;
   if (!options.input && options.micName) {
     micIndex = (await listVoiceInputDevices(signal)).find(({ name }) => name === options.micName)?.index;
@@ -693,16 +835,20 @@ export async function runLocalVoice(
   let turns: VoiceTurns | undefined;
   let capture: ReturnType<typeof Bun.spawn> | undefined;
   let routedCapture: ReturnType<typeof createVoiceCapture> | undefined;
+  let liveOwner: AbortController | undefined;
   let liveSTT: ReturnType<typeof startLiveRecognition> | undefined;
   let speech: { worker: ReturnType<typeof startQwenPlayback>; key: string; controller: AbortController } | undefined;
+  let speechSwap: Promise<void> = Promise.resolve();
   try {
     let settings = options.playback;
+    let transcriptConfig: VoiceTranscriptSettings = options.transcript ?? {};
+    let sttConfig: VoiceSttModelOptions = options.sttOptions ?? {};
     let playback: AbortController | undefined;
     let playbackFinished: Promise<void> | undefined;
     let generating: QwenSpeechProgress | undefined;
     let replies = options.spokenReplies !== false;
     let previewing = false;
-    const keyFor = (value: QwenVoice) => qwenModel(value.size, value.reference ? "Base" : "CustomVoice");
+    const keyFor = (value: QwenVoice) => ttsModel(value);
     const warmSpeech = (value: QwenVoice) => {
       if (speech) return speech.worker;
       const owner = new AbortController();
@@ -710,6 +856,24 @@ export async function runLocalVoice(
       const worker = startQwenPlayback(value, python, player, workerSignal, io.preload);
       speech = { worker, key: keyFor(value), controller: owner };
       return worker;
+    };
+    const swapSpeech = (value: QwenVoice) => {
+      speechSwap = speechSwap
+        .catch(() => undefined)
+        .then(async () => {
+          if (signal.aborted || !replies || generating) return;
+          if (speech && speech.key === keyFor(value)) return;
+          if (speech) {
+            const old = speech;
+            speech = undefined;
+            old.controller.abort();
+            await old.worker.waitForExit();
+            io.preload?.();
+          }
+          if (!signal.aborted && replies && keyFor(settings) === keyFor(value)) {
+            warmSpeech(settings);
+          }
+        });
     };
     if (replies) warmSpeech(settings);
     const log = io.log;
@@ -721,9 +885,10 @@ export async function runLocalVoice(
       dictation = false,
       liveText?: string,
     ): Promise<RecognizedSpeech> {
-      const transcript = options.transcript ?? {};
+      const activeRecognizer = selected;
+      const transcript = transcriptConfig;
       const mode =
-        !dictation && selected.backend === "mlx" && selected.modelType === "nemotron_transcribe"
+        !dictation && activeRecognizer.backend === "mlx" && activeRecognizer.modelType === "nemotron_transcribe"
           ? transcript.nemotronMode === "speakers"
             ? "saa"
             : transcript.nemotronMode === "style"
@@ -754,7 +919,7 @@ export async function runLocalVoice(
           for (let i = 0; i + 1 < pcm.length; i += 2) energy += pcm.readInt16LE(i) ** 2;
           const measured = `Captured clip: ${(pcm.length / 32000).toFixed(1)} seconds; RMS ${voiceLevelDb(Math.sqrt(energy / (pcm.length / 2)))} dBFS.`;
           const scores: unknown[] =
-            selected.backend === "sherpa" && Array.isArray(result.ys_log_probs) ? result.ys_log_probs : [];
+            activeRecognizer.backend === "sherpa" && Array.isArray(result.ys_log_probs) ? result.ys_log_probs : [];
           const finite = scores.filter(
             (value): value is number => typeof value === "number" && Number.isFinite(value) && value <= 0,
           );
@@ -768,13 +933,27 @@ export async function runLocalVoice(
       }
       if (liveText !== undefined) return processResult({ text: liveText });
       const path = join(dir, `utterance-${++utteranceId}.wav`);
+      let hotwordsPath: string | undefined;
       try {
         await Bun.write(path, wav(pcm));
         recognitionSignal.throwIfAborted();
+        const currentStt = sttConfig;
+        const mlxOptions =
+          activeRecognizer.backend === "mlx"
+            ? buildMlxSttOptions(activeRecognizer, currentStt, mode, false)
+            : undefined;
+        let sherpaArgs: string[] | undefined;
+        if (activeRecognizer.backend === "sherpa") {
+          if (!isSherpaWhisperArgs(activeRecognizer.args) && currentStt.parakeetHotwords?.length) {
+            hotwordsPath = join(dir, `hotwords-${utteranceId}.txt`);
+            await Bun.write(hotwordsPath, `${currentStt.parakeetHotwords.join("\n")}\n`);
+          }
+          sherpaArgs = buildSherpaSttArgs(activeRecognizer.args, currentStt, hotwordsPath);
+        }
         const stt = Bun.spawn(
-          selected.backend === "mlx"
-            ? [python, "-I", "-c", mlxTranscription, selected.directory, path, mode]
-            : [sherpa, "--num-threads=2", ...selected.args, path],
+          activeRecognizer.backend === "mlx"
+            ? [python, "-I", "-c", mlxTranscription, activeRecognizer.directory, path, JSON.stringify(mlxOptions)]
+            : [sherpa, "--num-threads=2", ...(sherpaArgs ?? activeRecognizer.args), path],
           { stdout: "pipe", stderr: "pipe", signal: recognitionSignal },
         );
         const [output, diagnostic, code] = await Promise.all([
@@ -785,7 +964,7 @@ export async function runLocalVoice(
         recognitionSignal.throwIfAborted();
         if (code !== 0) {
           const detail = terminalText(diagnostic.trim().split("\n").at(-1) ?? "").slice(-400);
-          const message = `Local ${selected.backend === "mlx" ? "MLX" : "Sherpa"} recognition failed (exit ${code}). ${detail}`;
+          const message = `Local ${activeRecognizer.backend === "mlx" ? "MLX" : "Sherpa"} recognition failed (exit ${code}). ${detail}`;
           throw new Error(message); // effect-shape-allow: platform subprocess adapter reports decoder failure.
         }
         for (const line of output.split("\n")) {
@@ -800,6 +979,7 @@ export async function runLocalVoice(
         throw error; // effect-shape-allow: keep microphone errors recoverable and report file-mode failures after draining.
       } finally {
         await rm(path, { force: true });
+        if (hotwordsPath) await rm(hotwordsPath, { force: true });
       }
     }
     const voiceTurns = new VoiceTurns(
@@ -821,10 +1001,13 @@ export async function runLocalVoice(
           const selected = settings;
           const prepareSignal = AbortSignal.any([signal, reply]); // effect-shape-allow: session and barge-in both cancel synthesis.
           prepareSignal.throwIfAborted();
+          await speechSwap;
+          prepareSignal.throwIfAborted();
           if (speech && speech.key !== keyFor(selected)) {
-            speech.controller.abort();
-            await speech.worker.waitForExit();
+            const old = speech;
             speech = undefined;
+            old.controller.abort();
+            await old.worker.waitForExit();
             io.preload?.();
           }
           prepareSignal.throwIfAborted();
@@ -874,19 +1057,33 @@ export async function runLocalVoice(
     );
     voiceTurns.setSpokenReplies(options.spokenReplies !== false);
     turns = voiceTurns;
-    if (
-      io.transcriptPreview &&
-      selected.backend === "mlx" &&
-      (selected.modelType === "nemotron_asr" || selected.modelType === "voxtral_realtime")
-    ) {
-      liveSTT = startLiveRecognition(python, selected.directory, signal);
-    }
+    const startLiveIfSupported = (next: typeof selected) => {
+      if (!io.transcriptPreview || next.backend !== "mlx" || next.modelType === "nemotron_transcribe") {
+        return;
+      }
+      const owner = new AbortController();
+      const liveSignal = AbortSignal.any([signal, owner.signal]); // effect-shape-allow: swap streaming STT worker without interrupting capture.
+      liveOwner = owner;
+      liveSTT = startLiveRecognition(python, next.directory, liveSignal, {
+        modelType: next.modelType,
+        sessionOptions: buildMlxSttOptions(next, sttConfig, "plain", true),
+      });
+    };
+    const stopLive = async () => {
+      const oldOwner = liveOwner;
+      const oldWorker = liveSTT;
+      liveOwner = undefined;
+      liveSTT = undefined;
+      oldOwner?.abort();
+      await oldWorker?.exited;
+    };
+    startLiveIfSupported(selected);
     const detector = createVoiceCapture({
       pauseMs: options.transcript?.pauseMs,
       threshold: options.threshold ?? defaultVoiceThreshold,
       turns: voiceTurns,
       target: io.captureTarget,
-      live: liveSTT?.begin,
+      live: io.transcriptPreview ? (onPreview) => liveSTT?.begin(onPreview) : undefined,
       preview: io.transcriptPreview,
       onTruncated: () =>
         io.log(
@@ -930,6 +1127,7 @@ export async function runLocalVoice(
     })();
     let started = false;
     let muted = false;
+    let modelSwap: Promise<void> = Promise.resolve();
     const controls: VoiceControls = {
       setMuted(value) {
         if (muted === value) return;
@@ -939,11 +1137,66 @@ export async function runLocalVoice(
       },
       setSpokenReplies(enabled) {
         replies = enabled;
-        if (enabled && !signal.aborted) warmSpeech(settings);
+        if (enabled && !signal.aborted) swapSpeech(settings);
         voiceTurns.setSpokenReplies(enabled && !previewing);
       },
       setPlayback(value) {
         settings = value;
+        if (replies && !signal.aborted && (!speech || speech.key !== keyFor(value))) swapSpeech(value);
+      },
+      setThreshold(value) {
+        detector.setThreshold(value);
+      },
+      setBargeIn(enabled) {
+        voiceTurns.setBargeIn(enabled);
+      },
+      setTranscript(value) {
+        transcriptConfig = value;
+        detector.setPauseMs(value.pauseMs);
+      },
+      setSttOptions(value) {
+        sttConfig = value;
+        if (selected.backend === "mlx" && selected.modelType !== "nemotron_transcribe" && io.transcriptPreview) {
+          const task = modelSwap
+            .catch(() => undefined)
+            .then(async () => {
+              if (signal.aborted) return;
+              await stopLive();
+              if (signal.aborted) return;
+              io.transcriptPreview?.(undefined);
+              startLiveIfSupported(selected);
+            });
+          modelSwap = task;
+        }
+      },
+      setModel(modelPath) {
+        const task = modelSwap
+          .catch(() => undefined)
+          .then(async () => {
+            signal.throwIfAborted();
+            const nextRecognizer = await voiceRecognizer(modelPath);
+            if (!nextRecognizer) throw new Error("The voice model is missing required files."); // effect-shape-allow: validate replacement STT model before swapping.
+            if (nextRecognizer.backend === "sherpa" && !Bun.which(sherpa))
+              // effect-shape-allow: report missing Sherpa binary when switching to a Sherpa model.
+              throw new VoiceSetupError(
+                "Sherpa speech recognition was not found.",
+                "Install Rovo.app or put sherpa-onnx-offline on PATH, then retry.",
+                "https://k2-fsa.github.io/sherpa/onnx/install/index.html",
+                "Copy install link",
+              );
+            if (nextRecognizer.backend === "mlx") {
+              await findQwenPython(signal, nextRecognizer.modelType);
+            }
+            signal.throwIfAborted();
+            await stopLive();
+            signal.throwIfAborted();
+            selected = nextRecognizer;
+            detector.reset();
+            io.transcriptPreview?.(undefined);
+            startLiveIfSupported(selected);
+          });
+        modelSwap = task.catch(() => undefined);
+        return task;
       },
       async setPreviewing(active) {
         if (previewing !== active) {
@@ -992,11 +1245,13 @@ export async function runLocalVoice(
     if (recognitionFailure) throw recognitionFailure.error; // effect-shape-allow: file-mode callers must receive recognition errors.
   } finally {
     controller.abort();
+    liveOwner?.abort();
     routedCapture?.reset();
     await Promise.all([
       turns?.drain(),
       routedCapture?.drain(),
       capture?.exited,
+      speechSwap,
       speech?.worker.waitForExit(),
       liveSTT?.exited,
     ]);

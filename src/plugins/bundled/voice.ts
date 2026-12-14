@@ -14,11 +14,12 @@ import {
   voiceCutoffReminder,
   voiceReplyReminder,
 } from "../../core/voice-reply";
-import { RelayError } from "../../effect/errors";
 import { runEffect } from "../../effect/runtime";
 import {
   defaultVoiceThreshold,
+  isSherpaWhisperArgs,
   listVoiceInputDevices,
+  listVoiceOutputDevices,
   runLocalVoice,
   terminalText,
   voiceLevelDb,
@@ -27,6 +28,29 @@ import {
   type VoiceReplyStream,
   type VoiceControls,
 } from "../../platform/local-voice";
+import {
+  cohereDefaults,
+  cohereLanguages,
+  nemotronAsrContextPresets,
+  nemotronAsrDefaults,
+  nemotronAsrDelayPresets,
+  nemotronAsrLanguages,
+  parakeetDecodingMethods,
+  parseAttContextSize,
+  parseHotwordsList,
+  parseLanguageCode,
+  parseSttDelayMs,
+  parseWhisperFrameThreshold,
+  voxtralDefaults,
+  voxtralDelayPresets,
+  whisperDefaults,
+  whisperFrameThresholdPresets,
+  whisperLanguages,
+  type CohereTranscriptMode,
+  type ParakeetDecodingMethod,
+  type SttLanguageOption,
+  type VoiceSttModelOptions,
+} from "../../platform/voice-stt-options";
 import {
   downloadVoiceModel,
   listManagedVoiceModels,
@@ -48,25 +72,55 @@ import {
   playVoiceReference,
   type QwenDesignSettings,
   qwenLanguages,
-  qwenSizes,
   qwenSpeakers,
   speechProgressLabel,
   type QwenSpeechProgress,
   VoiceSetupError,
   type QwenVoice,
 } from "../../platform/voice-qwen";
-import { mkdir, readdir, rename, rm } from "node:fs/promises";
+import {
+  audio8Defaults,
+  kokoroDefaults,
+  kokoroLanguageGroups,
+  kokoroLanguageSamples,
+  kokoroVoices,
+  nanoEdgeDefaults,
+  nanoEdgeVoices,
+  parseAudio8Temperature,
+  parseAudio8TopK,
+  parseAudio8TopP,
+  parseBlendWeight,
+  parseNanoEdgeScale,
+  parseNanoEdgeSeed,
+  parseQwenRepetitionPenalty,
+  parseQwenStreamingInterval,
+  parseTinyVocaPauseMs,
+  parseTinyVocaPitchRange,
+  parseTinyVocaPitchShift,
+  qwenPlaybackDefaults,
+  qwenStreamingIntervalPresets,
+  tinyVocaDefaults,
+  tinyVocaPausePresets,
+  tinyVocaVoices,
+  ttsEngineLabel,
+  ttsEngines,
+  ttsSynthesisChoices,
+  type KokoroVoice,
+  type TtsEngine,
+  type TtsSynthesisChoice,
+} from "../../platform/voice-tts-models";
+import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { uuid } from "../../platform/crypto";
 import { getConfigDir } from "../../platform/paths";
 import type { RelayCommand, RelayPluginFactory, RelayWidgetHandle } from "../types";
 
 const modelHelp = "Open /voice models to download or add a speech recognition model.";
-const usage = "on | off | status | models | settings | speaker | synthesis | replies | auto-submit | mute | test";
+const usage =
+  "on | off | status | models | settings | speaker | synthesis | tts-options | replies | auto-submit | mute | test";
 const managedModel = (path: string) => voiceModelCatalog.find(({ id }) => join(voiceModelRoot(), id) === path);
 const modelLabel = (path: string) => managedModel(path)?.label ?? terminalText(basename(path));
 const speakerPreviewDelayMs = 400;
-const downloadConcurrency = 2;
-const startDownloads = "start-downloads";
+const catalogDownloadPrefix = "download-catalog:";
 const downloadProgressKey = "model-downloads";
 const noiseHelp =
   "Reduces steady fan or AC noise. Does not cancel speaker echo or remove other voices. Use headphones for echo. Requires FFmpeg with afftdn.";
@@ -134,7 +188,9 @@ const choices = [
   "speaker",
   "speed",
   "tone",
+  "stt-options",
   "synthesis",
+  "tts-options",
   "delivery",
   "language",
   "design",
@@ -143,6 +199,7 @@ const choices = [
   "forget-speaker",
   "test",
   "mic",
+  "output",
   "sensitivity",
   "barge-in",
   "replies",
@@ -232,19 +289,158 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     return speakers.sort((left, right) => left.label.localeCompare(right.label));
   }
 
+  function configuredEngine(): TtsEngine {
+    const engine = storage.get("tts.engine");
+    return ttsEngines.find((value) => value === engine) ?? "qwen";
+  }
+
+  function configuredSynthesis(): TtsSynthesisChoice {
+    const engine = configuredEngine();
+    if (engine === "qwen") return storage.get("qwen.size") === "1.7b" ? "1.7b" : "0.6b";
+    return engine;
+  }
+
+  function selectedDesignId(engine = configuredEngine()): string | undefined {
+    const key = engine === "audio8" ? "audio8.speaker" : engine === "qwen" ? "qwen.speaker" : undefined;
+    const value = key ? storage.get(key) : undefined;
+    return typeof value === "string" && /^[0-9a-f-]{36}$/u.test(value) ? value : undefined;
+  }
+
+  function outputDevice(): string | undefined {
+    const name = storage.get("playback.outputDevice");
+    return typeof name === "string" && name ? name : undefined;
+  }
+
   function playback(saved?: DesignedSpeaker): QwenVoice {
+    const engine = configuredEngine();
+    const size = storage.get("qwen.size") === "1.7b" ? "1.7b" : "0.6b";
+    const speedRaw = storage.get("qwen.speed");
+    const speed = typeof speedRaw === "number" ? parseQwenSpeed(String(speedRaw)) : undefined;
+    const output = outputDevice();
+    if (engine === "tiny-voca") {
+      const voice = storage.get("tinyVoca.voice");
+      const pitchShiftRaw = storage.get("tinyVoca.pitchShift");
+      const pitchRangeRaw = storage.get("tinyVoca.pitchRange");
+      const pauseRaw = storage.get("tinyVoca.pauseMs");
+      return {
+        engine,
+        size,
+        speaker: tinyVocaVoices.find(({ id }) => id === voice)?.id ?? tinyVocaDefaults.voice,
+        speed,
+        ...(output ? { outputDevice: output } : {}),
+        pitchShift:
+          typeof pitchShiftRaw === "number"
+            ? parseTinyVocaPitchShift(String(pitchShiftRaw))
+            : tinyVocaDefaults.pitchShift,
+        pitchRange:
+          typeof pitchRangeRaw === "number"
+            ? parseTinyVocaPitchRange(String(pitchRangeRaw))
+            : tinyVocaDefaults.pitchRange,
+        pauseMs: typeof pauseRaw === "number" ? parseTinyVocaPauseMs(String(pauseRaw)) : tinyVocaDefaults.pauseMs,
+      };
+    }
+    if (engine === "kokoro") {
+      const voice = storage.get("kokoro.voice");
+      const primary = kokoroVoices.find(({ id }) => id === voice)?.id ?? kokoroDefaults.voice;
+      const blendRaw = storage.get("kokoro.blendVoice");
+      const blend = kokoroVoices.find(({ id }) => id === blendRaw && id !== primary)?.id;
+      const weightRaw = storage.get("kokoro.blendWeight");
+      return {
+        engine,
+        size,
+        speaker: primary,
+        ...(blend
+          ? {
+              blendVoice: blend,
+              blendWeight:
+                typeof weightRaw === "number" ? parseBlendWeight(String(weightRaw)) : kokoroDefaults.blendWeight,
+            }
+          : {}),
+        speed,
+        ...(output ? { outputDevice: output } : {}),
+      };
+    }
+    if (engine === "nano-edge") {
+      const voice = storage.get("nanoEdge.voice");
+      const primary = nanoEdgeVoices.find(({ id }) => id === voice)?.id ?? nanoEdgeDefaults.voice;
+      const blendRaw = storage.get("nanoEdge.blendVoice");
+      const blend = nanoEdgeVoices.find(({ id }) => id === blendRaw && id !== primary)?.id;
+      const weightRaw = storage.get("nanoEdge.blendWeight");
+      const seedRaw = storage.get("nanoEdge.seed");
+      const noiseRaw = storage.get("nanoEdge.noiseScale");
+      const creakRaw = storage.get("nanoEdge.creakScale");
+      return {
+        engine,
+        size,
+        speaker: primary,
+        ...(blend
+          ? {
+              blendVoice: blend,
+              blendWeight:
+                typeof weightRaw === "number" ? parseBlendWeight(String(weightRaw)) : nanoEdgeDefaults.blendWeight,
+            }
+          : {}),
+        speed,
+        ...(output ? { outputDevice: output } : {}),
+        seed: typeof seedRaw === "number" ? parseNanoEdgeSeed(String(seedRaw)) : nanoEdgeDefaults.seed,
+        noiseScale: typeof noiseRaw === "number" ? parseNanoEdgeScale(String(noiseRaw)) : nanoEdgeDefaults.noiseScale,
+        creakScale: typeof creakRaw === "number" ? parseNanoEdgeScale(String(creakRaw)) : nanoEdgeDefaults.creakScale,
+      };
+    }
+    if (engine === "audio8") {
+      const tempRaw = storage.get("audio8.temperature");
+      const topPRaw = storage.get("audio8.topP");
+      const topKRaw = storage.get("audio8.topK");
+      const seedRaw = storage.get("audio8.seed");
+      const doSampleRaw = storage.get("audio8.doSample");
+      const localRefAudio = storage.get("audio8.refAudio");
+      const localRefText = storage.get("audio8.refText");
+      const usingLocalRef =
+        storage.get("audio8.speaker") === "local" && typeof localRefAudio === "string" && localRefAudio.length > 0;
+      const seed = typeof seedRaw === "number" ? parseNanoEdgeSeed(String(seedRaw)) : undefined;
+      return {
+        engine,
+        size,
+        speed,
+        ...(output ? { outputDevice: output } : {}),
+        reference: usingLocalRef ? localRefAudio : saved?.reference,
+        referenceText: usingLocalRef
+          ? typeof localRefText === "string" && localRefText.trim()
+            ? localRefText.trim()
+            : undefined
+          : saved?.settings?.sample,
+        doSample: typeof doSampleRaw === "boolean" ? doSampleRaw : audio8Defaults.doSample,
+        ...(seed !== undefined ? { seed } : {}),
+        temperature: typeof tempRaw === "number" ? parseAudio8Temperature(String(tempRaw)) : audio8Defaults.temperature,
+        topP: typeof topPRaw === "number" ? parseAudio8TopP(String(topPRaw)) : audio8Defaults.topP,
+        topK: typeof topKRaw === "number" ? parseAudio8TopK(String(topKRaw)) : audio8Defaults.topK,
+      };
+    }
     const selected = storage.get("qwen.speaker");
     const configuredLanguage = storage.get("qwen.language");
     const delivery = storage.get("qwen.delivery");
-    const speed = storage.get("qwen.speed");
+    const qTemp = storage.get("qwen.temperature");
+    const qTopP = storage.get("qwen.topP");
+    const qTopK = storage.get("qwen.topK");
+    const qRep = storage.get("qwen.repetitionPenalty");
+    const qStream = storage.get("qwen.stream");
+    const qInterval = storage.get("qwen.streamingInterval");
     return {
-      size: storage.get("qwen.size") === "1.7b" ? "1.7b" : "0.6b",
+      engine: "qwen",
+      size,
       speaker: qwenSpeakers.find(({ id }) => id === selected)?.id ?? "aiden",
       reference: saved?.reference,
       referenceText: saved?.settings?.sample,
       language: qwenLanguages.find((item) => item === configuredLanguage),
       delivery: typeof delivery === "string" ? delivery : undefined,
-      speed: typeof speed === "number" ? parseQwenSpeed(String(speed)) : undefined,
+      ...(typeof qTemp === "number" ? { temperature: parseAudio8Temperature(String(qTemp)) } : {}),
+      ...(typeof qTopP === "number" ? { topP: parseAudio8TopP(String(qTopP)) } : {}),
+      ...(typeof qTopK === "number" ? { topK: parseAudio8TopK(String(qTopK)) } : {}),
+      ...(typeof qRep === "number" ? { repetitionPenalty: parseQwenRepetitionPenalty(String(qRep)) } : {}),
+      ...(typeof qStream === "boolean" ? { stream: qStream } : {}),
+      ...(typeof qInterval === "number" ? { streamingInterval: parseQwenStreamingInterval(String(qInterval)) } : {}),
+      speed,
+      ...(output ? { outputDevice: output } : {}),
     };
   }
 
@@ -253,11 +449,8 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     if (!current) return;
     const revision = (current.playbackRevision ?? 0) + 1;
     current.playbackRevision = revision;
-    const selected = storage.get("qwen.speaker");
-    const saved =
-      typeof selected === "string" && /^[0-9a-f-]{36}$/u.test(selected)
-        ? (await designedSpeakers()).find(({ id }) => id === selected)
-        : undefined;
+    const designId = selectedDesignId();
+    const saved = designId ? (await designedSpeakers()).find(({ id }) => id === designId) : undefined;
     if (session !== current || revision !== current.playbackRevision) return;
     current.playback = playback(saved);
     current.controls?.setPlayback(current.playback);
@@ -265,28 +458,687 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
   }
 
   async function setSynthesis(value?: string) {
+    const current = configuredSynthesis();
+    const synthesisOptions: readonly { value: TtsSynthesisChoice; label: string; description: string }[] = [
+      {
+        value: "0.6b",
+        label: "Qwen3-TTS 0.6B",
+        description: "Smaller Qwen MLX; 9 built-in voices + custom designs · 24 kHz",
+      },
+      {
+        value: "1.7b",
+        label: "Qwen3-TTS 1.7B",
+        description: "Larger Qwen MLX; supports vocal delivery prompts + custom designs · 24 kHz",
+      },
+      {
+        value: "tiny-voca",
+        label: "Tiny Voca English (4.5M)",
+        description: "Ultra-fast ONNX CPU (~27 MB); 8 voices in 4 styles, pitch controls · English",
+      },
+      {
+        value: "kokoro",
+        label: "Kokoro 82M",
+        description: "Fast MLX (~327 MB); 54 voices across 9 languages · requires misaki[en]",
+      },
+      {
+        value: "nano-edge",
+        label: "Nano Edge TTS (3.3M)",
+        description: "Ultra-fast ONNX Kokoro distill (~58 MB); 28 English voices, no espeak · English",
+      },
+      {
+        value: "audio8",
+        label: "Audio8 Realistic Air (0.6B)",
+        description: "MLX DualAR (~2.5 GB); 23 languages, 44.1 kHz, zero-shot voice cloning",
+      },
+    ];
     const choice =
       value?.toLowerCase() ??
       (await relay.ui.select(
-        "Qwen3-TTS synthesis checkpoint",
-        qwenSizes.map((size) => ({
-          value: size,
-          label: `${size.toUpperCase()}${playback().size === size ? " (selected)" : ""}`,
-          description:
-            size === "0.6b"
-              ? "Smaller; built-in voices without delivery instructions"
-              : "Larger; built-in voices with delivery instructions",
+        "Text-to-speech synthesis model",
+        synthesisOptions.map((item) => ({
+          value: item.value,
+          label: `${item.label}${current === item.value ? " (selected)" : ""}`,
+          description: item.description,
         })),
         { signal: lifetime.signal },
       ));
     if (choice === undefined || disposed) return;
-    if (!qwenSizes.some((size) => size === choice)) {
-      relay.ui.toast("Use /voice synthesis 0.6b or 1.7b.", "warning");
+    const matched = ttsSynthesisChoices.find((item) => item === choice);
+    if (!matched) {
+      relay.ui.toast(`Use /voice synthesis ${ttsSynthesisChoices.join(" | ")}.`, "warning");
       return;
     }
-    storage.set("qwen.size", choice);
+    const nextEngine: TtsEngine = matched === "0.6b" || matched === "1.7b" ? "qwen" : matched;
+    if (session && nextEngine !== "qwen") {
+      const nextVoice =
+        nextEngine === "kokoro"
+          ? (kokoroVoices.find(({ id }) => id === storage.get("kokoro.voice"))?.id ?? kokoroDefaults.voice)
+          : undefined;
+      try {
+        await findQwenPython(lifetime.signal, undefined, nextEngine, nextVoice);
+      } catch (error) {
+        await reportVoiceError(error, "Text-to-speech", lifetime.signal);
+        return;
+      }
+      if (disposed) return;
+    }
+    if (choice === "0.6b" || choice === "1.7b") {
+      storage.set("tts.engine", "qwen");
+      storage.set("qwen.size", choice);
+      await refreshPlayback();
+      relay.ui.toast(`Qwen3-TTS ${choice.toUpperCase()}`);
+      return;
+    }
+    storage.set("tts.engine", choice);
     await refreshPlayback();
-    relay.ui.toast(`Qwen3-TTS ${choice.toUpperCase()}`);
+    const picked = synthesisOptions.find((item) => item.value === choice);
+    relay.ui.toast(`Text-to-speech: ${picked?.label ?? choice}`);
+  }
+
+  function configuredAudio8LocalReference(): { readonly path: string; readonly text?: string } | undefined {
+    const refAudio = storage.get("audio8.refAudio");
+    if (typeof refAudio !== "string" || !refAudio) return undefined;
+    const refText = storage.get("audio8.refText");
+    return {
+      path: refAudio,
+      ...(typeof refText === "string" && refText.trim() ? { text: refText.trim() } : {}),
+    };
+  }
+
+  async function configureAudio8LocalReference(cwd: string): Promise<boolean> {
+    const dialog = { signal: lifetime.signal };
+    const existing = configuredAudio8LocalReference();
+    const rawPath = await relay.ui.input(
+      "Audio8 local reference audio file (zero-shot cloning)",
+      "/path/to/reference.wav (blank to clear)",
+      { ...dialog, defaultValue: existing?.path ?? "" },
+    );
+    if (rawPath === undefined || disposed) return false;
+    const trimmedPath = rawPath.trim();
+    if (!trimmedPath) {
+      storage.delete("audio8.refAudio");
+      storage.delete("audio8.refText");
+      if (storage.get("audio8.speaker") === "local") storage.delete("audio8.speaker");
+      await refreshPlayback();
+      relay.ui.toast("Cleared Audio8 local reference audio.");
+      return true;
+    }
+    const resolvedPath = trimmedPath.startsWith("~/")
+      ? join(homedir(), trimmedPath.slice(2))
+      : resolve(cwd, trimmedPath);
+    const info = await stat(resolvedPath).catch(() => undefined);
+    if (disposed) return false;
+    if (!info?.isFile() || info.size <= 0) {
+      relay.ui.toast("Expected an existing non-empty local audio file (e.g. WAV, MP3, M4A, or FLAC).", "warning");
+      return false;
+    }
+    const rawTranscript = await relay.ui.input(
+      "Reference audio transcript (optional; improves cloning accuracy)",
+      "Exact words spoken in the reference clip, or leave blank",
+      { ...dialog, defaultValue: existing?.text ?? "" },
+    );
+    if (rawTranscript === undefined || disposed) return false;
+    const transcript = rawTranscript.trim();
+    if (transcript.length > 500) {
+      relay.ui.toast("Use at most 500 characters for the reference audio transcript.", "warning");
+      return false;
+    }
+    storage.set("audio8.refAudio", resolvedPath);
+    if (transcript) storage.set("audio8.refText", transcript);
+    else storage.delete("audio8.refText");
+    storage.set("audio8.speaker", "local");
+    await refreshPlayback();
+    relay.ui.toast(`Audio8 local reference: ${terminalText(basename(resolvedPath))}`);
+    return true;
+  }
+
+  async function configureTtsOptions(nested = false, cwd = process.cwd()): Promise<void> {
+    const engine = configuredEngine();
+    const dialog = { signal: lifetime.signal };
+    if (engine === "qwen") {
+      while (!disposed) {
+        const current = playback();
+        const supportsDelivery = current.size === "1.7b" || Boolean(selectedDesignId("qwen"));
+        const temperature = current.temperature ?? qwenPlaybackDefaults.temperature;
+        const topP = current.topP ?? qwenPlaybackDefaults.topP;
+        const topK = current.topK ?? qwenPlaybackDefaults.topK;
+        const repetitionPenalty = current.repetitionPenalty ?? qwenPlaybackDefaults.repetitionPenalty;
+        const stream = current.stream ?? qwenPlaybackDefaults.stream;
+        const streamingInterval = current.streamingInterval ?? qwenPlaybackDefaults.streamingInterval;
+        const choice = await relay.ui.select(
+          "Qwen3-TTS options",
+          [
+            { value: "language", label: `Spoken language · ${current.language ?? "auto"}` },
+            ...(supportsDelivery
+              ? [
+                  {
+                    value: "delivery",
+                    label: `Vocal delivery · ${current.delivery ? terminalText(current.delivery) : "default"}`,
+                    description: "Applies to 1.7B built-in voices or regenerates a saved design",
+                  },
+                ]
+              : []),
+            {
+              value: "temperature",
+              label: `Temperature · ${temperature}${current.temperature === undefined ? " (default)" : ""}`,
+              description:
+                "Controls vocal randomness & expressiveness (0.05–2.0; lower is steadier, higher is livelier)",
+            },
+            {
+              value: "topP",
+              label: `Top-p · ${topP}${current.topP === undefined ? " (default)" : ""}`,
+              description: "Nucleus sampling cutoff (0.05–1.0; lower trims unusual sounds)",
+            },
+            {
+              value: "topK",
+              label: `Top-k · ${topK}${current.topK === undefined ? " (default)" : ""}`,
+              description: "Limits choices to top K audio tokens per step (0–200; 0 disables)",
+            },
+            {
+              value: "repetitionPenalty",
+              label: `Repetition penalty · ${repetitionPenalty}${current.repetitionPenalty === undefined ? " (default)" : ""}`,
+              description: "Discourages repeated or stuck audio loops (1.0–2.0; 1.0 turns off)",
+            },
+            {
+              value: "stream",
+              label: `Streaming audio chunks · ${stream ? "On" : "Off"}`,
+              description: "Stream decoded audio chunks for lower latency, or wait for the full clip",
+            },
+            ...(stream
+              ? [
+                  {
+                    value: "streamingInterval",
+                    label: `Streaming chunk size · ${streamingInterval} s`,
+                    description:
+                      "Seconds of audio per streamed chunk (0.2–10 s; smaller starts faster, larger sounds smoother)",
+                  },
+                ]
+              : []),
+            {
+              value: "reset",
+              label: "Reset sampling & streaming to defaults",
+              description: "Temp 0.9 · Top-p 1 · Top-k 50 · Rep penalty 1.05 · Stream 0.4 s",
+            },
+            ...(nested ? [{ value: "back", label: "Back to text-to-speech" }] : []),
+          ],
+          dialog,
+        );
+        if (!choice || choice === "back" || disposed) return;
+        if (choice === "language") await setLanguage();
+        else if (choice === "delivery") await setDelivery("", true);
+        else if (choice === "reset") {
+          storage.delete("qwen.temperature");
+          storage.delete("qwen.topP");
+          storage.delete("qwen.topK");
+          storage.delete("qwen.repetitionPenalty");
+          storage.delete("qwen.stream");
+          storage.delete("qwen.streamingInterval");
+          await refreshPlayback();
+          relay.ui.toast("Qwen3-TTS sampling and streaming reset to defaults.");
+        } else if (choice === "temperature") {
+          const input = await relay.ui.input(
+            "Qwen3-TTS temperature (0.05–2.0; lower is steadier, higher is livelier)",
+            `Blank resets to default (${qwenPlaybackDefaults.temperature})`,
+            { ...dialog, defaultValue: String(temperature) },
+          );
+          if (input === undefined || disposed) continue;
+          const trimmed = input.trim();
+          const parsed = !trimmed ? qwenPlaybackDefaults.temperature : parseAudio8Temperature(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast("Enter a temperature from 0.05 to 2.0.", "warning");
+            continue;
+          }
+          if (parsed === qwenPlaybackDefaults.temperature) storage.delete("qwen.temperature");
+          else storage.set("qwen.temperature", parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Qwen3-TTS temperature: ${parsed}`);
+        } else if (choice === "topP") {
+          const input = await relay.ui.input(
+            "Qwen3-TTS top-p nucleus sampling (0.05–1.0; lower trims unusual sounds)",
+            `Blank resets to default (${qwenPlaybackDefaults.topP})`,
+            { ...dialog, defaultValue: String(topP) },
+          );
+          if (input === undefined || disposed) continue;
+          const trimmed = input.trim();
+          const parsed = !trimmed ? qwenPlaybackDefaults.topP : parseAudio8TopP(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast("Enter a top-p value from 0.05 to 1.0.", "warning");
+            continue;
+          }
+          if (parsed === qwenPlaybackDefaults.topP) storage.delete("qwen.topP");
+          else storage.set("qwen.topP", parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Qwen3-TTS top-p: ${parsed}`);
+        } else if (choice === "topK") {
+          const input = await relay.ui.input(
+            "Qwen3-TTS top-k token limit (0–200; 0 disables)",
+            `Blank resets to default (${qwenPlaybackDefaults.topK})`,
+            { ...dialog, defaultValue: String(topK) },
+          );
+          if (input === undefined || disposed) continue;
+          const trimmed = input.trim();
+          const parsed = !trimmed ? qwenPlaybackDefaults.topK : parseAudio8TopK(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast("Enter a whole number from 0 to 200 for top-k.", "warning");
+            continue;
+          }
+          if (parsed === qwenPlaybackDefaults.topK) storage.delete("qwen.topK");
+          else storage.set("qwen.topK", parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Qwen3-TTS top-k: ${parsed}`);
+        } else if (choice === "repetitionPenalty") {
+          const input = await relay.ui.input(
+            "Qwen3-TTS repetition penalty (1.0–2.0; discourages repeated audio loops)",
+            `Blank resets to default (${qwenPlaybackDefaults.repetitionPenalty})`,
+            { ...dialog, defaultValue: String(repetitionPenalty) },
+          );
+          if (input === undefined || disposed) continue;
+          const trimmed = input.trim();
+          const parsed = !trimmed ? qwenPlaybackDefaults.repetitionPenalty : parseQwenRepetitionPenalty(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast("Enter a repetition penalty from 1.0 to 2.0.", "warning");
+            continue;
+          }
+          if (parsed === qwenPlaybackDefaults.repetitionPenalty) storage.delete("qwen.repetitionPenalty");
+          else storage.set("qwen.repetitionPenalty", parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Qwen3-TTS repetition penalty: ${parsed}`);
+        } else if (choice === "stream") {
+          const picked = await relay.ui.select(
+            "Qwen3-TTS streaming audio chunks",
+            [
+              {
+                value: "on",
+                label: `On (default)${stream ? " (selected)" : ""}`,
+                description: "Decode and emit audio in chunks as tokens generate",
+              },
+              {
+                value: "off",
+                label: `Off${!stream ? " (selected)" : ""}`,
+                description: "Decode the full utterance at once (higher latency, single pass)",
+              },
+            ],
+            dialog,
+          );
+          if (picked === "on" || picked === "off") {
+            if (picked === "on") storage.delete("qwen.stream");
+            else storage.set("qwen.stream", false);
+            await refreshPlayback();
+            relay.ui.toast(`Qwen3-TTS streaming audio chunks: ${picked}`);
+          }
+        } else if (choice === "streamingInterval") {
+          while (!disposed) {
+            const picked = await relay.ui.select(
+              "Qwen3-TTS streaming chunk size",
+              [
+                ...qwenStreamingIntervalPresets.map((preset) => ({
+                  value: String(preset.value),
+                  label: `${preset.label}${streamingInterval === preset.value ? " (selected)" : ""}`,
+                })),
+                { value: "custom", label: "Custom · 0.2–10 s" },
+              ],
+              dialog,
+            );
+            if (picked === undefined || disposed) break;
+            const raw =
+              picked === "custom"
+                ? await relay.ui.input("Streaming chunk size in seconds (0.2–10)", "e.g. 0.8 or 1.5", {
+                    ...dialog,
+                    defaultValue: String(streamingInterval),
+                  })
+                : picked;
+            if (raw === undefined || disposed) continue;
+            const parsed = parseQwenStreamingInterval(raw);
+            if (parsed === undefined) {
+              relay.ui.toast("Enter a streaming chunk interval from 0.2 to 10 seconds.", "warning");
+              continue;
+            }
+            if (parsed === qwenPlaybackDefaults.streamingInterval) storage.delete("qwen.streamingInterval");
+            else storage.set("qwen.streamingInterval", parsed);
+            await refreshPlayback();
+            relay.ui.toast(`Qwen3-TTS streaming chunk size: ${parsed} s`);
+            break;
+          }
+        }
+        if (!nested) return;
+      }
+      return;
+    }
+    if (engine === "kokoro") {
+      relay.ui.toast("Kokoro language follows the chosen voice (/voice speaker); adjust pace with /voice speed.");
+      return;
+    }
+    if (engine === "tiny-voca") {
+      while (!disposed) {
+        const current = playback();
+        const pitchShift = current.pitchShift ?? tinyVocaDefaults.pitchShift;
+        const pitchRange = current.pitchRange ?? tinyVocaDefaults.pitchRange;
+        const pauseMs = current.pauseMs ?? tinyVocaDefaults.pauseMs;
+        const item = await relay.ui.select(
+          "Tiny Voca English options",
+          [
+            {
+              value: "pitchShift",
+              label: `Pitch shift · ${pitchShift > 0 ? `+${pitchShift}` : pitchShift} st`,
+              description: "Semitone offset (−6 to +6); shifts baseline vocal pitch",
+            },
+            {
+              value: "pitchRange",
+              label: `Pitch range · ${pitchRange}×`,
+              description: "Intonation expressiveness scale (0.5–2.0; 1.0 is default)",
+            },
+            {
+              value: "pauseMs",
+              label: `Inter-sentence pause · ${pauseMs} ms`,
+              description: "Silence inserted between sentences (0–1000 ms; default 120 ms)",
+            },
+            {
+              value: "reset",
+              label: "Reset to defaults",
+              description: "Pitch shift 0 st · Pitch range 1× · Pause 120 ms",
+            },
+            ...(nested ? [{ value: "back", label: "Back to text-to-speech" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("tinyVoca.pitchShift");
+          storage.delete("tinyVoca.pitchRange");
+          storage.delete("tinyVoca.pauseMs");
+          await refreshPlayback();
+          relay.ui.toast("Tiny Voca options reset to defaults.");
+          if (!nested) return;
+          continue;
+        }
+        if (item === "pitchShift") {
+          while (!disposed) {
+            const choice = await relay.ui.select(
+              "Tiny Voca pitch shift (semitones)",
+              [
+                { value: "0", label: `Default · 0 st${pitchShift === 0 ? " (selected)" : ""}` },
+                { value: "2", label: `Higher · +2 st${pitchShift === 2 ? " (selected)" : ""}` },
+                { value: "1", label: `Slightly higher · +1 st${pitchShift === 1 ? " (selected)" : ""}` },
+                { value: "-1", label: `Slightly lower · −1 st${pitchShift === -1 ? " (selected)" : ""}` },
+                { value: "-2", label: `Lower · −2 st${pitchShift === -2 ? " (selected)" : ""}` },
+                { value: "custom", label: "Custom · −6 to +6 st" },
+              ],
+              dialog,
+            );
+            if (choice === undefined || disposed) break;
+            const input =
+              choice === "custom"
+                ? await relay.ui.input("Pitch shift in semitones (−6 to +6)", "e.g. 1.5 or -2", {
+                    ...dialog,
+                    defaultValue: String(pitchShift),
+                  })
+                : choice;
+            if (input === undefined || disposed) continue;
+            const parsed = parseTinyVocaPitchShift(input);
+            if (parsed === undefined) {
+              relay.ui.toast("Enter a pitch shift from -6 to +6 semitones.", "warning");
+              continue;
+            }
+            if (parsed === tinyVocaDefaults.pitchShift) storage.delete("tinyVoca.pitchShift");
+            else storage.set("tinyVoca.pitchShift", parsed);
+            await refreshPlayback();
+            relay.ui.toast(`Tiny Voca pitch shift: ${parsed > 0 ? `+${parsed}` : parsed} st`);
+            break;
+          }
+        } else if (item === "pitchRange") {
+          while (!disposed) {
+            const choice = await relay.ui.select(
+              "Tiny Voca pitch range (intonation)",
+              [
+                { value: "1", label: `Default · 1×${pitchRange === 1 ? " (selected)" : ""}` },
+                { value: "0.75", label: `Calm · 0.75×${pitchRange === 0.75 ? " (selected)" : ""}` },
+                { value: "1.25", label: `Expressive · 1.25×${pitchRange === 1.25 ? " (selected)" : ""}` },
+                { value: "1.5", label: `Very expressive · 1.5×${pitchRange === 1.5 ? " (selected)" : ""}` },
+                { value: "custom", label: "Custom · 0.5–2×" },
+              ],
+              dialog,
+            );
+            if (choice === undefined || disposed) break;
+            const input =
+              choice === "custom"
+                ? await relay.ui.input("Pitch range multiplier (0.5–2.0)", "e.g. 1.2", {
+                    ...dialog,
+                    defaultValue: String(pitchRange),
+                  })
+                : choice;
+            if (input === undefined || disposed) continue;
+            const parsed = parseTinyVocaPitchRange(input);
+            if (parsed === undefined) {
+              relay.ui.toast("Enter a pitch range from 0.5 to 2.0.", "warning");
+              continue;
+            }
+            if (parsed === tinyVocaDefaults.pitchRange) storage.delete("tinyVoca.pitchRange");
+            else storage.set("tinyVoca.pitchRange", parsed);
+            await refreshPlayback();
+            relay.ui.toast(`Tiny Voca pitch range: ${parsed}×`);
+            break;
+          }
+        } else if (item === "pauseMs") {
+          while (!disposed) {
+            const choice = await relay.ui.select(
+              "Tiny Voca inter-sentence pause",
+              [
+                ...tinyVocaPausePresets.map((preset) => ({
+                  value: String(preset.ms),
+                  label: `${preset.label}${pauseMs === preset.ms ? " (selected)" : ""}`,
+                })),
+                { value: "custom", label: "Custom · 0–1000 ms" },
+              ],
+              dialog,
+            );
+            if (choice === undefined || disposed) break;
+            const input =
+              choice === "custom"
+                ? await relay.ui.input("Inter-sentence pause in ms (0–1000)", "e.g. 150 or 0", {
+                    ...dialog,
+                    defaultValue: String(pauseMs),
+                  })
+                : choice;
+            if (input === undefined || disposed) continue;
+            const parsed = parseTinyVocaPauseMs(input);
+            if (parsed === undefined) {
+              relay.ui.toast("Enter a whole number from 0 to 1000 ms.", "warning");
+              continue;
+            }
+            if (parsed === tinyVocaDefaults.pauseMs) storage.delete("tinyVoca.pauseMs");
+            else storage.set("tinyVoca.pauseMs", parsed);
+            await refreshPlayback();
+            relay.ui.toast(`Tiny Voca inter-sentence pause: ${parsed} ms`);
+            break;
+          }
+        }
+        if (!nested) return;
+      }
+      return;
+    }
+    if (engine === "nano-edge") {
+      const current = playback().seed ?? nanoEdgeDefaults.seed;
+      const input = await relay.ui.input(
+        "Nano Edge deterministic noise seed (0 or higher)",
+        "Blank or 0 uses the default seed",
+        { ...dialog, defaultValue: String(current) },
+      );
+      if (input === undefined || disposed) return;
+      const trimmed = input.trim();
+      const parsed = !trimmed || trimmed === "default" ? nanoEdgeDefaults.seed : parseNanoEdgeSeed(trimmed);
+      if (parsed === undefined) {
+        relay.ui.toast("Enter a whole number 0 or higher for the Nano Edge seed.", "warning");
+        return;
+      }
+      if (parsed === nanoEdgeDefaults.seed) storage.delete("nanoEdge.seed");
+      else storage.set("nanoEdge.seed", parsed);
+      await refreshPlayback();
+      relay.ui.toast(`Nano Edge seed: ${parsed}`);
+      return;
+    }
+    if (engine === "audio8") {
+      while (!disposed) {
+        const current = playback();
+        const doSample = current.doSample ?? audio8Defaults.doSample;
+        const seed = current.seed;
+        const temperature = current.temperature ?? audio8Defaults.temperature;
+        const topP = current.topP ?? audio8Defaults.topP;
+        const topK = current.topK ?? audio8Defaults.topK;
+        const localRef = configuredAudio8LocalReference();
+        const usingLocalRef = storage.get("audio8.speaker") === "local" && Boolean(localRef);
+        const item = await relay.ui.select(
+          "Audio8 Realistic Air options",
+          [
+            {
+              value: "mode",
+              label: `Decoding mode · ${doSample ? "Sampling" : "Greedy"}`,
+              description: "Sampling adds natural variation; greedy always picks the top token (deterministic)",
+            },
+            {
+              value: "seed",
+              label: `Seed · ${seed !== undefined ? seed : "Random"}`,
+              description: "Fixed integer seed for reproducible speech, or blank for random",
+            },
+            {
+              value: "temperature",
+              label: `Temperature · ${temperature}`,
+              description: doSample ? "0.05–2.0 (default 0.7)" : "0.05–2.0 · inactive in greedy mode",
+            },
+            {
+              value: "topP",
+              label: `Top-p · ${topP}`,
+              description: doSample ? "0.05–1.0 (default 0.9)" : "0.05–1.0 · inactive in greedy mode",
+            },
+            {
+              value: "topK",
+              label: `Top-k · ${topK}`,
+              description: doSample ? "0–200 (default 50)" : "0–200 · inactive in greedy mode",
+            },
+            {
+              value: "reference",
+              label: `Local reference audio · ${localRef ? `${terminalText(basename(localRef.path))}${usingLocalRef ? " (active)" : " (saved)"}` : "None"}`,
+              description: "Zero-shot voice cloning from a local WAV/MP3/M4A/FLAC file",
+            },
+            {
+              value: "reset",
+              label: "Reset sampling & seed to defaults",
+              description: "Sampling · Random seed · Temperature 0.7 · Top-p 0.9 · Top-k 50",
+            },
+            ...(nested ? [{ value: "back", label: "Back to text-to-speech" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("audio8.doSample");
+          storage.delete("audio8.seed");
+          storage.delete("audio8.temperature");
+          storage.delete("audio8.topP");
+          storage.delete("audio8.topK");
+          await refreshPlayback();
+          relay.ui.toast("Audio8 sampling and seed reset to defaults.");
+          if (!nested) return;
+          continue;
+        }
+        if (item === "mode") {
+          const picked = await relay.ui.select(
+            "Audio8 decoding mode",
+            [
+              {
+                value: "sampling",
+                label: `Sampling (default)${doSample ? " (selected)" : ""}`,
+                description: "Natural variation using temperature, top-p, and top-k",
+              },
+              {
+                value: "greedy",
+                label: `Greedy (deterministic)${!doSample ? " (selected)" : ""}`,
+                description: "Always picks the most likely audio token; ignores temperature/top-p/top-k",
+              },
+            ],
+            dialog,
+          );
+          if (picked === "sampling" || picked === "greedy") {
+            if (picked === "sampling") storage.delete("audio8.doSample");
+            else storage.set("audio8.doSample", false);
+            await refreshPlayback();
+            relay.ui.toast(`Audio8 decoding mode: ${picked}`);
+          }
+          if (!nested) return;
+          continue;
+        }
+        if (item === "seed") {
+          const input = await relay.ui.input(
+            "Audio8 random seed (0 or higher; blank for random)",
+            "Blank uses a new random seed each utterance",
+            { ...dialog, defaultValue: seed !== undefined ? String(seed) : "" },
+          );
+          if (input === undefined || disposed) continue;
+          const trimmed = input.trim();
+          if (!trimmed || trimmed.toLowerCase() === "random" || trimmed.toLowerCase() === "default") {
+            storage.delete("audio8.seed");
+            await refreshPlayback();
+            relay.ui.toast("Audio8 seed: random");
+          } else {
+            const parsed = parseNanoEdgeSeed(trimmed);
+            if (parsed === undefined) {
+              relay.ui.toast("Enter a whole number 0 or higher, or leave blank for random.", "warning");
+              continue;
+            }
+            storage.set("audio8.seed", parsed);
+            await refreshPlayback();
+            relay.ui.toast(`Audio8 seed: ${parsed}`);
+          }
+          if (!nested) return;
+          continue;
+        }
+        if (item === "reference") {
+          await configureAudio8LocalReference(cwd);
+          if (!nested) return;
+          continue;
+        }
+        const label =
+          item === "temperature" ? "Temperature (0.05–2.0)" : item === "topP" ? "Top-p (0.05–1.0)" : "Top-k (0–200)";
+        const currentValue = item === "temperature" ? temperature : item === "topP" ? topP : topK;
+        const input = await relay.ui.input(`Audio8 ${label}`, "Blank resets to default", {
+          ...dialog,
+          defaultValue: String(currentValue),
+        });
+        if (input === undefined || disposed) continue;
+        const trimmed = input.trim();
+        if (item === "temperature") {
+          const parsed = !trimmed ? audio8Defaults.temperature : parseAudio8Temperature(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast("Enter a temperature from 0.05 to 2.0.", "warning");
+            continue;
+          }
+          if (parsed === audio8Defaults.temperature) storage.delete("audio8.temperature");
+          else storage.set("audio8.temperature", parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Audio8 temperature: ${parsed}`);
+        } else if (item === "topP") {
+          const parsed = !trimmed ? audio8Defaults.topP : parseAudio8TopP(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast("Enter a top-p value from 0.05 to 1.0.", "warning");
+            continue;
+          }
+          if (parsed === audio8Defaults.topP) storage.delete("audio8.topP");
+          else storage.set("audio8.topP", parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Audio8 top-p: ${parsed}`);
+        } else {
+          const parsed = !trimmed ? audio8Defaults.topK : parseAudio8TopK(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast("Enter a whole number from 0 to 200 for top-k.", "warning");
+            continue;
+          }
+          if (parsed === audio8Defaults.topK) storage.delete("audio8.topK");
+          else storage.set("audio8.topK", parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Audio8 top-k: ${parsed}`);
+        }
+        if (!nested) return;
+      }
+    }
   }
 
   async function setLanguage(value?: string) {
@@ -401,31 +1253,44 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     const signal = AbortSignal.any([lifetime.signal, current.signal]); // effect-shape-allow: cancel the test on voice off or plugin shutdown.
     const work = async () => {
       const player = nativeVoicePlayer;
-      const python = await findQwenPython(signal);
-      const selected = storage.get("qwen.speaker");
-      const saved = (await designedSpeakers()).find(({ id }) => id === selected);
+      const engine = configuredEngine();
+      const designId = selectedDesignId(engine);
+      const saved = designId ? (await designedSpeakers()).find(({ id }) => id === designId) : undefined;
       signal.throwIfAborted();
-      const options = playback(saved);
-      const builtin = qwenSpeakers.find(({ id }) => id === options.speaker);
-      if (typeof selected === "string" && /^[0-9a-f-]{36}$/u.test(selected) && !saved) {
+      if (designId && !saved) {
         return Promise.reject(
           new Error("Saved voice reference is missing. Select a different speaker with /voice speaker."),
         );
       }
-      const language =
-        options.language && options.language !== "auto"
-          ? options.language
-          : (saved?.settings?.language ?? builtin?.language ?? "english");
-      await playQwen(
-        speakerSamples[language === "auto" ? "english" : language],
-        options,
-        python,
-        player,
-        signal,
-        (event) => {
-          if (!disposed) relay.ui.setEditorStatus("voice-test", speechProgressLabel(event));
-        },
-      );
+      const options = playback(saved);
+      if (engine === "audio8" && storage.get("audio8.speaker") === "local" && options.reference) {
+        const refInfo = await stat(options.reference).catch(() => undefined);
+        signal.throwIfAborted();
+        if (!refInfo?.isFile() || refInfo.size <= 0) {
+          return Promise.reject(
+            new Error("Saved local reference audio file is missing. Choose another file with /voice speaker."),
+          );
+        }
+      }
+      const python = await findQwenPython(signal, undefined, engine, options.speaker);
+      let sample = speakerSamples.english;
+      if (engine === "kokoro") {
+        const voice = kokoroVoices.find(({ id }) => id === options.speaker);
+        sample = kokoroLanguageSamples[voice?.langCode ?? "a"];
+      } else if (engine === "audio8") {
+        const lang = saved?.settings?.language;
+        sample = lang && lang !== "auto" ? speakerSamples[lang] : speakerSamples.english;
+      } else if (engine === "qwen") {
+        const builtin = qwenSpeakers.find(({ id }) => id === options.speaker);
+        const language =
+          options.language && options.language !== "auto"
+            ? options.language
+            : (saved?.settings?.language ?? builtin?.language ?? "english");
+        sample = speakerSamples[language === "auto" ? "english" : language];
+      }
+      await playQwen(sample, options, python, player, signal, (event) => {
+        if (!disposed) relay.ui.setEditorStatus("voice-test", speechProgressLabel(event));
+      });
     };
     const attempt = work();
     previewPlayback = attempt;
@@ -557,7 +1422,14 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       async function previewDraft(file: string) {
         try {
           await withVoicePreview(signal, (previewSignal) =>
-            playVoiceReference(file, playback().speed ?? 1, previewSignal),
+            playVoiceReference(
+              file,
+              playback().speed ?? 1,
+              previewSignal,
+              nativeVoicePlayer,
+              undefined,
+              outputDevice(),
+            ),
           );
         } catch (error) {
           await reportVoiceError(error, "Voice draft preview", signal);
@@ -697,7 +1569,10 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             temporary = undefined;
           }
           if (disposed) return;
-          if (!deliveryEdit) storage.set("qwen.speaker", original?.id ?? basename(pending).slice(".draft-".length));
+          if (!deliveryEdit) {
+            const designId = original?.id ?? basename(pending).slice(".draft-".length);
+            storage.set(configuredEngine() === "audio8" ? "audio8.speaker" : "qwen.speaker", designId);
+          }
           await refreshPlayback();
           relay.ui.toast(
             deliveryEdit ? `Saved delivery for ${terminalText(label)}.` : `Saved and selected ${terminalText(label)}.`,
@@ -799,6 +1674,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     await rm(retired, { force: true, recursive: true });
     if (disposed) return;
     if (storage.get("qwen.speaker") === speaker.id) storage.delete("qwen.speaker");
+    if (storage.get("audio8.speaker") === speaker.id) storage.delete("audio8.speaker");
     relay.ui.toast(`Removed ${terminalText(speaker.label)}.`);
   }
 
@@ -814,10 +1690,20 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       : defaultVoiceThreshold;
   }
 
+  async function restartActiveSession() {
+    const active = session;
+    if (!active || disposed) return;
+    const { threadId, muted, spokenReplies } = active;
+    stop(false);
+    await start(threadId, { muted, spokenReplies });
+  }
+
   async function setMicrophone(value: string) {
+    const previous = microphone();
     if (value === "default") {
       storage.delete("capture.mic");
-      relay.ui.toast(`Microphone: system default${nextActivation()}`);
+      if (session && previous !== undefined) await restartActiveSession();
+      relay.ui.toast("Microphone: system default");
       return;
     }
     const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)]); // effect-shape-allow: bound device discovery.
@@ -828,7 +1714,11 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       const name = await relay.ui.select(
         "Microphone input",
         [
-          { value: "", label: `System default${current ? "" : " (selected)"}` },
+          {
+            value: "",
+            label: `System default${current ? "" : " (selected)"}`,
+            description: "Follow macOS default input device",
+          },
           ...Array.from(new Set(devices.map((entry) => entry.name))).map((device) => ({
             value: device,
             label: `${terminalText(device)}${device === current ? " (selected)" : ""}`,
@@ -840,9 +1730,53 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       if (!name) storage.delete("capture.mic");
       else if (devices.some((device) => device.name === name)) storage.set("capture.mic", name);
       else return;
-      relay.ui.toast(`Microphone: ${terminalText(name || "system default")}${nextActivation()}`);
+      const next = microphone();
+      if (session && next !== previous) await restartActiveSession();
+      relay.ui.toast(`Microphone: ${terminalText(name || "system default")}`);
     } catch (error) {
       await reportVoiceError(error, "Microphone", lifetime.signal);
+    }
+  }
+
+  async function setOutputDevice(value: string) {
+    if (value === "default") {
+      storage.delete("playback.outputDevice");
+      await refreshPlayback();
+      relay.ui.toast("Audio output: system default");
+      return;
+    }
+    const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)]); // effect-shape-allow: bound output device discovery.
+    try {
+      const devices = await listVoiceOutputDevices(signal);
+      if (disposed) return;
+      const current = outputDevice();
+      const systemDefault = devices.find((entry) => entry.isDefault)?.name;
+      const name = await relay.ui.select(
+        "Audio output (speaker)",
+        [
+          {
+            value: "",
+            label: `System default${current ? "" : " (selected)"}`,
+            description: systemDefault
+              ? `Follow macOS default (${terminalText(systemDefault)})`
+              : "Follow macOS default output device",
+          },
+          ...devices.map((device) => ({
+            value: device.name,
+            label: `${terminalText(device.name)}${device.name === current ? " (selected)" : ""}`,
+            description: device.isDefault ? "Current macOS default" : undefined,
+          })),
+        ],
+        { signal: lifetime.signal },
+      );
+      if (name === undefined || disposed) return;
+      if (!name) storage.delete("playback.outputDevice");
+      else if (devices.some((device) => device.name === name)) storage.set("playback.outputDevice", name);
+      else return;
+      await refreshPlayback();
+      relay.ui.toast(`Audio output: ${terminalText(name || "system default")}`);
+    } catch (error) {
+      await reportVoiceError(error, "Audio output", lifetime.signal);
     }
   }
 
@@ -883,7 +1817,9 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         }
         storage.set("capture.thresholdDb", db);
       }
-      relay.ui.toast(`Speech threshold: ${voiceLevelDb(speechThreshold())} dBFS${nextActivation()}`);
+      const nextThreshold = speechThreshold();
+      session?.controls?.setThreshold(nextThreshold);
+      relay.ui.toast(`Speech threshold: ${voiceLevelDb(nextThreshold)} dBFS`);
       return;
     }
   }
@@ -896,10 +1832,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
   function configuredTone() {
     const tone = storage.get("tone");
     return (tone === "custom" ? savedCustomTone() : replyTones.find(({ value }) => value === tone)) ?? replyTones[0];
-  }
-
-  function nextActivation() {
-    return session ? " (restart voice to apply)" : "";
   }
 
   async function previewSpeaker(play: (signal: AbortSignal) => Promise<void>, signal: AbortSignal): Promise<void> {
@@ -919,16 +1851,292 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     }
   }
 
-  async function setSpeaker(filter: string, nested = false) {
-    if (filter.toLowerCase() === "default") {
-      storage.delete("qwen.speaker");
-      await refreshPlayback();
-      relay.ui.toast("Speaker: Aiden");
+  async function setSpeaker(filter: string, nested = false, cwd = process.cwd()) {
+    const engine = configuredEngine();
+    const query = filter.trim().toLowerCase();
+    const dialog = { signal: lifetime.signal };
+    if (query === "default") {
+      if (engine === "tiny-voca") {
+        storage.delete("tinyVoca.voice");
+        await refreshPlayback();
+        relay.ui.toast("Speaker: Assistant (F)");
+      } else if (engine === "kokoro") {
+        storage.delete("kokoro.voice");
+        await refreshPlayback();
+        relay.ui.toast("Speaker: Heart (F)");
+      } else if (engine === "nano-edge") {
+        storage.delete("nanoEdge.voice");
+        await refreshPlayback();
+        relay.ui.toast("Speaker: Heart (F)");
+      } else if (engine === "audio8") {
+        storage.delete("audio8.speaker");
+        await refreshPlayback();
+        relay.ui.toast("Speaker: Audio8 default (no reference)");
+      } else {
+        storage.delete("qwen.speaker");
+        await refreshPlayback();
+        relay.ui.toast("Speaker: Aiden");
+      }
       return;
     }
-    const selected = storage.get("qwen.speaker") ?? "aiden";
+
     const options = playback();
-    const query = filter.toLowerCase();
+
+    if (engine === "tiny-voca") {
+      const selected = options.speaker ?? tinyVocaDefaults.voice;
+      const matches = tinyVocaVoices.filter((voice) =>
+        `${voice.id} ${voice.label} ${voice.style} ${voice.gender}`.toLowerCase().includes(query),
+      );
+      if (!matches.length) {
+        relay.ui.toast("No matching Tiny Voca voices.", "warning");
+        return;
+      }
+      let python: string;
+      try {
+        python = await findQwenPython(lifetime.signal, undefined, "tiny-voca");
+      } catch (error) {
+        await reportVoiceError(error, "Voice preview", lifetime.signal);
+        return;
+      }
+      const chosen = await relay.ui.select(
+        "Tiny Voca English voices",
+        matches.map((voice) => ({
+          value: voice.id,
+          label: `${voice.label}${voice.id === selected ? " (selected)" : ""}`,
+          description: voice.description,
+        })),
+        {
+          ...dialog,
+          onHighlight(value) {
+            const voice = matches.find(({ id }) => id === value);
+            if (!voice) return;
+            const preview = new AbortController();
+            void previewSpeaker(
+              (signal) =>
+                playQwen(speakerSamples.english, { ...options, speaker: voice.id }, python, nativeVoicePlayer, signal),
+              preview.signal,
+            );
+            return () => preview.abort();
+          },
+        },
+      );
+      if (disposed || !chosen) return;
+      const picked = matches.find(({ id }) => id === chosen);
+      if (!picked) return;
+      storage.set("tinyVoca.voice", picked.id);
+      await refreshPlayback();
+      relay.ui.toast(`Speaker: ${picked.label}`);
+      return;
+    }
+
+    if (engine === "kokoro" || engine === "nano-edge") {
+      const catalog: readonly KokoroVoice[] = engine === "kokoro" ? kokoroVoices : nanoEdgeVoices;
+      const storageKey = engine === "kokoro" ? "kokoro.voice" : "nanoEdge.voice";
+      const titlePrefix = engine === "kokoro" ? "Kokoro 82M" : "Nano Edge TTS";
+      const selected = options.speaker ?? (engine === "kokoro" ? kokoroDefaults.voice : nanoEdgeDefaults.voice);
+      const matches = catalog.filter((voice) =>
+        `${voice.id} ${voice.label} ${voice.group} ${voice.gender}`.toLowerCase().includes(query),
+      );
+      const groups = [...new Set(matches.map(({ langCode }) => langCode))];
+      if (!groups.length) {
+        relay.ui.toast(`No matching ${titlePrefix} voices.`, "warning");
+        return;
+      }
+      let python: string;
+      try {
+        python = await findQwenPython(lifetime.signal, undefined, engine);
+      } catch (error) {
+        await reportVoiceError(error, "Voice preview", lifetime.signal);
+        return;
+      }
+      const direct = Boolean(query && groups.length === 1);
+      while (!disposed) {
+        const group = direct
+          ? groups[0]
+          : await relay.ui.select(
+              `${titlePrefix} · choose language or accent`,
+              groups.map((langCode) => ({
+                value: langCode,
+                label: kokoroLanguageGroups[langCode],
+                description:
+                  langCode === "j"
+                    ? "Requires misaki[ja]"
+                    : langCode === "z"
+                      ? "Requires misaki[zh]"
+                      : `${matches.filter((v) => v.langCode === langCode).length} voices`,
+              })),
+              dialog,
+            );
+        if (!group || disposed) return;
+        const langCode = groups.find((code) => code === group);
+        if (!langCode) return;
+        const entries = matches.filter((voice) => voice.langCode === langCode);
+        const chosen = await relay.ui.select(
+          `${titlePrefix} voices · ${kokoroLanguageGroups[langCode]}`,
+          [
+            ...(!direct ? [{ value: "", label: "Back to languages" }] : []),
+            ...entries.map((voice) => ({
+              value: voice.id,
+              label: `${voice.label}${voice.id === selected ? " (selected)" : ""}`,
+              description: voice.description,
+            })),
+          ],
+          {
+            ...dialog,
+            onHighlight(value) {
+              const voice = entries.find(({ id }) => id === value);
+              if (!voice) return;
+              const preview = new AbortController();
+              void previewSpeaker(
+                (signal) =>
+                  playQwen(
+                    kokoroLanguageSamples[voice.langCode],
+                    { ...options, speaker: voice.id },
+                    python,
+                    nativeVoicePlayer,
+                    signal,
+                  ),
+                preview.signal,
+              );
+              return () => preview.abort();
+            },
+          },
+        );
+        if (disposed) return;
+        if ((chosen === "" || (chosen === undefined && nested)) && !direct) continue;
+        if (chosen === undefined) return;
+        const picked = entries.find(({ id }) => id === chosen);
+        if (!picked) return;
+        storage.set(storageKey, picked.id);
+        await refreshPlayback();
+        relay.ui.toast(`Speaker: ${picked.label}`);
+        return;
+      }
+      return;
+    }
+
+    if (engine === "audio8") {
+      const localRef = configuredAudio8LocalReference();
+      const isLocalSelected = storage.get("audio8.speaker") === "local" && Boolean(localRef);
+      const selected = isLocalSelected ? "local" : (selectedDesignId("audio8") ?? "");
+      const saved = (await designedSpeakers()).filter(({ label }) => label.toLowerCase().includes(query));
+      const includeDefault = !query || "default no reference unconditioned".includes(query);
+      const includeLocal =
+        !query ||
+        `local reference audio file zero-shot clone ${localRef ? basename(localRef.path) : ""}`
+          .toLowerCase()
+          .includes(query);
+      if (!includeDefault && !includeLocal && !saved.length) {
+        relay.ui.toast("No matching Audio8 speakers or saved designs.", "warning");
+        return;
+      }
+      let python: string | undefined;
+      if (includeDefault) {
+        try {
+          python = await findQwenPython(lifetime.signal, undefined, "audio8");
+        } catch (error) {
+          await reportVoiceError(error, "Voice preview", lifetime.signal);
+          return;
+        }
+      }
+      const chosen = await relay.ui.select(
+        "Audio8 Realistic Air voice",
+        [
+          ...(includeDefault
+            ? [
+                {
+                  value: "default",
+                  label: `Default (no reference)${selected ? "" : " (selected)"}`,
+                  description:
+                    saved.length || localRef
+                      ? "Unconditioned realistic voice · 23 languages"
+                      : "Unconditioned voice · choose a local file or /voice design to clone a voice",
+                },
+              ]
+            : []),
+          ...(includeLocal && localRef
+            ? [
+                {
+                  value: "local",
+                  label: `Local audio · ${terminalText(basename(localRef.path))}${isLocalSelected ? " (selected)" : ""}`,
+                  description: `Zero-shot clone from ${terminalText(localRef.path)}`,
+                },
+              ]
+            : []),
+          ...(includeLocal
+            ? [
+                {
+                  value: "choose-local",
+                  label: localRef ? "Change local reference audio…" : "Use a local audio file…",
+                  description: "Zero-shot voice cloning from a local WAV/MP3/M4A/FLAC clip",
+                },
+              ]
+            : []),
+          ...saved.map((entry) => ({
+            value: entry.id,
+            label: `${terminalText(entry.label)}${entry.id === selected ? " (selected)" : ""}`,
+            description: "Zero-shot cloned voice from saved reference",
+          })),
+        ],
+        {
+          ...dialog,
+          onHighlight(value) {
+            const design = saved.find(({ id }) => id === value);
+            const previewLocal = value === "local" && localRef ? localRef.path : undefined;
+            if (!design && !previewLocal && (value !== "default" || !python)) return;
+            const preview = new AbortController();
+            const runtimePython = python;
+            void previewSpeaker(async (signal) => {
+              const refPath = design?.reference ?? previewLocal;
+              if (refPath)
+                await playVoiceReference(
+                  refPath,
+                  options.speed ?? 1,
+                  signal,
+                  nativeVoicePlayer,
+                  undefined,
+                  options.outputDevice,
+                  runtimePython,
+                );
+              else if (runtimePython)
+                await playQwen(
+                  speakerSamples.english,
+                  { ...options, reference: undefined, referenceText: undefined },
+                  runtimePython,
+                  nativeVoicePlayer,
+                  signal,
+                );
+            }, preview.signal);
+            return () => preview.abort();
+          },
+        },
+      );
+      if (disposed || !chosen) return;
+      if (chosen === "default") {
+        storage.delete("audio8.speaker");
+        await refreshPlayback();
+        relay.ui.toast("Speaker: Audio8 default (no reference)");
+        return;
+      }
+      if (chosen === "local" && localRef) {
+        storage.set("audio8.speaker", "local");
+        await refreshPlayback();
+        relay.ui.toast(`Speaker: ${terminalText(basename(localRef.path))} (local reference)`);
+        return;
+      }
+      if (chosen === "choose-local") {
+        await configureAudio8LocalReference(cwd);
+        return;
+      }
+      const entry = saved.find(({ id }) => id === chosen);
+      if (!entry) return;
+      storage.set("audio8.speaker", entry.id);
+      await refreshPlayback();
+      relay.ui.toast(`Speaker: ${terminalText(entry.label)}`);
+      return;
+    }
+
+    const selected = storage.get("qwen.speaker") ?? "aiden";
     const speakers = qwenSpeakers.filter((item) => `${item.label} ${item.language}`.toLowerCase().includes(query));
     const saved = (await designedSpeakers()).filter(({ label }) => label.toLowerCase().includes(query));
     const groups = [...new Set(speakers.map(({ language }) => language)), ...(saved.length ? ["saved"] : [])];
@@ -937,7 +2145,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       return;
     }
 
-    const dialog = { signal: lifetime.signal };
     let player: string | undefined;
     let python: string | undefined;
     if (speakers.length) {
@@ -983,7 +2190,16 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             const design = saved.find(({ id }) => id === value);
             if (!design && (!previewRuntime || !builtin)) return;
             void previewSpeaker(async (signal) => {
-              if (design) await playVoiceReference(design.reference, options.speed ?? 1, signal);
+              if (design)
+                await playVoiceReference(
+                  design.reference,
+                  options.speed ?? 1,
+                  signal,
+                  nativeVoicePlayer,
+                  undefined,
+                  options.outputDevice,
+                  previewRuntime?.python,
+                );
               else if (previewRuntime && builtin)
                 await playQwen(
                   speakerSamples[builtin.language],
@@ -1083,7 +2299,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         }
         storage.set("customTone", tone.style);
         storage.set("tone", tone.value);
-        relay.ui.toast(`Voice reply wording: ${tone.label}${nextActivation()}. This does not change vocal pitch.`);
+        relay.ui.toast(`Voice reply wording: ${tone.label}. This does not change vocal pitch.`);
         return;
       }
       const tone = replyTones.find(({ value }) => value === choice.toLowerCase());
@@ -1092,7 +2308,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         return;
       }
       storage.set("tone", tone.value);
-      relay.ui.toast(`Voice reply wording: ${tone.label}${nextActivation()}. This does not change vocal pitch.`);
+      relay.ui.toast(`Voice reply wording: ${tone.label}. This does not change vocal pitch.`);
       return;
     }
   }
@@ -1141,11 +2357,11 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       })),
     );
     if (!path || !models.includes(path) || disposed) return;
-    const managed = owned.has(path) ? managedModel(path) : undefined;
-    if (managed) {
-      const confirmed = await relay.ui.confirm("Remove voice model", `Delete Relay’s copy of ${managed.label}?`);
+    if (owned.has(path)) {
+      const id = managedModel(path)?.id ?? basename(path);
+      const confirmed = await relay.ui.confirm("Remove voice model", `Delete Relay’s copy of ${modelLabel(path)}?`);
       if (!confirmed || disposed) return;
-      await removeVoiceModel(managed.id);
+      await removeVoiceModel(id);
     }
     if (disposed) return;
     storage.set(
@@ -1156,8 +2372,35 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     relay.ui.toast(`Removed voice model: ${modelLabel(path)}`);
   }
 
+  async function applyRecognitionModel(path: string, successToast: string) {
+    storage.set("preferred", path);
+    const current = session;
+    if (!current || current.recognitionModel === path) {
+      relay.ui.toast(successToast);
+      return;
+    }
+    if (!current.controls) {
+      relay.ui.toast(`${successToast} (applying once voice finishes starting)`);
+      return;
+    }
+    try {
+      await current.controls.setModel(path);
+      if (disposed || session !== current) return;
+      current.recognitionModel = path;
+      showVoiceControls(current);
+      relay.ui.toast(successToast);
+    } catch (error) {
+      await reportVoiceError(error, "Speech-to-text", lifetime.signal);
+    }
+  }
+
   async function addModel(cwd: string, supplied?: string) {
-    const input = supplied ?? (await relay.ui.input("Add a local speech-to-text model", "/path/to/model"));
+    const input =
+      supplied ??
+      (await relay.ui.input(
+        "Local speech-to-text model directory (required)",
+        "/path/to/model (Sherpa ONNX + tokens.txt, or MLX config.json + *.safetensors)",
+      ));
     if (!input || disposed) return;
     const path = input.startsWith("~/") ? join(homedir(), input.slice(2)) : resolve(cwd, input);
     if (!(await voiceRecognizer(path))) {
@@ -1169,29 +2412,64 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       storage.set("models", [...new Set([...registeredModels(), path])]);
     }
     if (disposed) return;
-    storage.set("preferred", path);
-    relay.ui.toast(`Added voice model: ${modelLabel(path)}${session ? " (next activation)" : ""}`);
+    await applyRecognitionModel(path, `Added voice model: ${modelLabel(path)}`);
   }
 
   async function manageModels(cwd: string, threadId: string | null, nested = false): Promise<void> {
     const step = async () => {
       const models = await installedModels();
+      const installedSet = new Set(models);
+      const root = voiceModelRoot();
+      const notDownloaded = voiceModelCatalog.filter(({ id }) => !installedSet.has(join(root, id)));
       const removable =
         !session && (models.length > 0 || registeredModels().length > 0 || (await listManagedVoiceModels()).length > 0);
       if (disposed) return false;
       const next = preferredModel(models);
       const active = session?.recognitionModel;
       const unavailable = registeredModels().filter((path) => !models.includes(path));
+      const formatModelBytes = (bytes: number): string | undefined => {
+        if (bytes <= 0) return undefined;
+        if (bytes >= 1_000_000_000) return `~${(bytes / 1_000_000_000).toFixed(1)} GB`;
+        if (bytes >= 1_000_000) return `~${Math.round(bytes / 1_000_000)} MB`;
+        return "<1 MB";
+      };
+      const describeInstalled = async (path: string): Promise<string> => {
+        const offer = managedModel(path);
+        if (offer) return offer.description;
+        const recognizer = await voiceRecognizer(path);
+        const entries = await readdir(path, { withFileTypes: true }).catch(() => []);
+        let total = 0;
+        for (const entry of entries) {
+          if (!entry.isFile()) continue;
+          total += await stat(join(path, entry.name))
+            .then((info) => info.size)
+            .catch(() => 0);
+        }
+        const size = formatModelBytes(total);
+        const kind = recognizer?.backend === "mlx" ? "Local MLX model" : "Local Sherpa model";
+        return size ? `${kind} · ${size}` : kind;
+      };
+      const installedDescriptions: string[] = [];
+      for (const path of models) installedDescriptions.push(await describeInstalled(path));
+      if (disposed) return false;
       const chosen = await relay.ui.select(
         "Speech-to-text models",
         [
-          ...models.map((path) => ({
+          ...models.map((path, index) => ({
             value: path,
             label: `${modelLabel(path)}${path === active ? (session?.controls ? " (in use)" : " (starting)") : ""}${path === next && path !== active ? (session ? " (next start)" : " (selected)") : ""}`,
-            description: path === active && next !== active ? `${path} · select to keep using on next start` : path,
+            description: installedDescriptions[index]!,
           })),
-          { value: "download", label: "Download models…", description: "Browse models Relay can install" },
-          { value: "add", label: "Add a local model…", description: "Register an existing model directory" },
+          ...notDownloaded.map((offer) => ({
+            value: `${catalogDownloadPrefix}${offer.id}`,
+            label: `${offer.label} (not downloaded)`,
+            description: `${offer.description} · select to download`,
+          })),
+          {
+            value: "add",
+            label: "Add a local model…",
+            description: "Point to an existing local download of a supported model",
+          },
           ...(removable
             ? [
                 {
@@ -1203,17 +2481,32 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
                 },
               ]
             : []),
-          ...(nested ? [{ value: "back", label: "Back to voice settings" }] : []),
+          ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
         ],
         { signal: lifetime.signal },
       );
       if (!chosen || chosen === "back" || disposed) return false;
-      if (chosen === "download") await downloadModels(threadId);
-      else if (chosen === "add") await addModel(cwd);
+      if (chosen.startsWith(catalogDownloadPrefix)) {
+        const offerId = chosen.slice(catalogDownloadPrefix.length);
+        const offer = voiceModelCatalog.find(({ id }) => id === offerId);
+        if (!offer) return true;
+        const confirmed = await relay.ui.confirm(
+          "Download voice model",
+          `${offer.label}\n${offer.description}\n\nDownload and select this model?`,
+          { signal: lifetime.signal, confirmLabel: "Download", cancelLabel: "Cancel" },
+        );
+        if (!confirmed || disposed) return true;
+        const ok = await runModelDownload(offer.id, offer.label, threadId, async (onProgress) => {
+          await downloadVoiceModel(offer.id, lifetime.signal, undefined, undefined, onProgress);
+          return true;
+        });
+        if (ok && !disposed) {
+          await applyRecognitionModel(join(root, offer.id), `Downloaded and selected ${offer.label}`);
+        }
+      } else if (chosen === "add") await addModel(cwd);
       else if (chosen === "remove" && removable) await removeModel();
       else if (models.includes(chosen)) {
-        storage.set("preferred", chosen);
-        relay.ui.toast(`Voice model: ${modelLabel(chosen)}${session && chosen !== active ? " (next activation)" : ""}`);
+        await applyRecognitionModel(chosen, `Voice model: ${modelLabel(chosen)}`);
       }
       return true;
     };
@@ -1240,9 +2533,23 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     };
   }
 
+  async function activeRecognizer() {
+    const models = await installedModels();
+    const selectedPath = session?.recognitionModel ?? preferredModel(models);
+    return selectedPath ? voiceRecognizer(selectedPath) : undefined;
+  }
+
   async function configureTranscript(nested = false): Promise<void> {
     const step = async () => {
       const settings = transcriptSettings();
+      const recognizer = await activeRecognizer();
+      if (disposed) return false;
+      const isNemotronTranscribe = recognizer?.backend === "mlx" && recognizer.modelType === "nemotron_transcribe";
+      const cuesDescription = isNemotronTranscribe
+        ? "Share clip duration, input level, and Nemotron style cues"
+        : recognizer?.backend === "sherpa"
+          ? "Share clip duration, input level, and recognizer log score"
+          : "Share clip duration and input level";
       const dialog = { signal: lifetime.signal };
       const item = await relay.ui.select(
         "Transcript processing",
@@ -1266,14 +2573,18 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           {
             value: "cues",
             label: `Send acoustic cues · ${settings.sendCues ? "On" : "Off"}`,
-            description: "Share duration and input level; model-specific fields when available",
+            description: cuesDescription,
           },
-          {
-            value: "nemotron",
-            label: `Nemotron 3.5 Transcribe mode · ${settings.nemotronMode}`,
-            description: "Optional speaker attribution or style cues; not available on Nemotron Speech Streaming",
-          },
-          ...(nested ? [{ value: "back", label: "Back to voice settings" }] : []),
+          ...(isNemotronTranscribe
+            ? [
+                {
+                  value: "nemotron",
+                  label: `Nemotron 3.5 Transcribe mode · ${settings.nemotronMode}`,
+                  description: "Optional speaker attribution or style cues",
+                },
+              ]
+            : []),
+          ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
         ],
         dialog,
       );
@@ -1387,12 +2698,776 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         if (disposed || (mode !== "plain" && mode !== "speakers" && mode !== "style")) return true;
         storage.set("transcript.nemotronMode", mode);
       } else return true;
-      relay.ui.toast(`Transcript settings saved${nextActivation()}.`);
+      session?.controls?.setTranscript(transcriptSettings());
+      relay.ui.toast("Transcript settings saved.");
       return true;
     };
     do {
       if (!(await step())) return;
     } while (nested && !disposed);
+  }
+
+  function storedStringArray(key: string): string[] | undefined {
+    const raw = storage.get(key);
+    if (!Array.isArray(raw)) return undefined;
+    const cleaned = raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+    return cleaned.length ? cleaned : undefined;
+  }
+
+  function storedContextSize(key: string): readonly [number, number] | undefined {
+    const raw = storage.get(key);
+    if (!Array.isArray(raw) || raw.length !== 2) return undefined;
+    const [left, right] = raw;
+    if (
+      typeof left !== "number" ||
+      typeof right !== "number" ||
+      !Number.isInteger(left) ||
+      !Number.isInteger(right) ||
+      left < 1 ||
+      right < 0
+    ) {
+      return undefined;
+    }
+    return [left, right];
+  }
+
+  function sttOptions(): VoiceSttModelOptions {
+    const cohereMode = storage.get("stt.cohere.mode");
+    const cohereLanguage = storage.get("stt.cohere.language");
+    const nemotronAsrLanguage = storage.get("stt.nemotronAsr.language");
+    const nemotronAsrDelayMs = storage.get("stt.nemotronAsr.delayMs");
+    const voxtralDelayMs = storage.get("stt.voxtral.delayMs");
+    const whisperLanguage = storage.get("stt.whisper.language");
+    const whisperFrameThreshold = storage.get("stt.whisper.frameThreshold");
+    const whisperPrompt = storage.get("stt.whisper.prompt");
+    const nemotronTranscribeLanguage = storage.get("stt.nemotronTranscribe.language");
+    const nemotronTranscribePrompt = storage.get("stt.nemotronTranscribe.prompt");
+    const parakeetDecoding = storage.get("stt.parakeet.decoding");
+    return {
+      cohereMode: cohereMode === "verbatim" ? "verbatim" : cohereDefaults.mode,
+      cohereLanguage: typeof cohereLanguage === "string" && cohereLanguage ? cohereLanguage : cohereDefaults.language,
+      nemotronAsrLanguage:
+        typeof nemotronAsrLanguage === "string" && nemotronAsrLanguage
+          ? nemotronAsrLanguage
+          : nemotronAsrDefaults.language,
+      ...(typeof nemotronAsrDelayMs === "number" ? { nemotronAsrDelayMs } : {}),
+      ...(storedContextSize("stt.nemotronAsr.contextSize")
+        ? { nemotronAsrContextSize: storedContextSize("stt.nemotronAsr.contextSize") }
+        : {}),
+      ...(typeof voxtralDelayMs === "number" ? { voxtralDelayMs } : {}),
+      whisperLanguage:
+        typeof whisperLanguage === "string" && whisperLanguage ? whisperLanguage : whisperDefaults.language,
+      whisperFrameThreshold:
+        typeof whisperFrameThreshold === "number" ? whisperFrameThreshold : whisperDefaults.frameThreshold,
+      ...(typeof whisperPrompt === "string" && whisperPrompt.trim() ? { whisperPrompt: whisperPrompt.trim() } : {}),
+      ...(storedStringArray("stt.whisper.hotwords")
+        ? { whisperHotwords: storedStringArray("stt.whisper.hotwords") }
+        : {}),
+      ...(typeof nemotronTranscribeLanguage === "string" && nemotronTranscribeLanguage
+        ? { nemotronTranscribeLanguage }
+        : {}),
+      ...(typeof nemotronTranscribePrompt === "string" && nemotronTranscribePrompt.trim()
+        ? { nemotronTranscribePrompt: nemotronTranscribePrompt.trim() }
+        : {}),
+      ...(storedStringArray("stt.nemotronTranscribe.hotwords")
+        ? { nemotronTranscribeHotwords: storedStringArray("stt.nemotronTranscribe.hotwords") }
+        : {}),
+      nemotronTranscribeSpeculative: storage.get("stt.nemotronTranscribe.speculative") === true,
+      parakeetDecoding: parakeetDecoding === "modified_beam_search" ? "modified_beam_search" : "greedy_search",
+      ...(storedStringArray("stt.parakeet.hotwords")
+        ? { parakeetHotwords: storedStringArray("stt.parakeet.hotwords") }
+        : {}),
+    };
+  }
+
+  function applySttOptions() {
+    session?.controls?.setSttOptions(sttOptions());
+  }
+
+  function sttOptionsSummary(
+    recognizer: Awaited<ReturnType<typeof voiceRecognizer>>,
+    opts: VoiceSttModelOptions,
+  ): { title: string; summary: string } | undefined {
+    if (!recognizer) return undefined;
+    if (recognizer.backend === "mlx") {
+      if (recognizer.modelType === "cohere_asr_v2") {
+        return {
+          title: "Cohere Transcribe options",
+          summary: `Mode: ${opts.cohereMode ?? cohereDefaults.mode} · Language: ${opts.cohereLanguage ?? cohereDefaults.language}`,
+        };
+      }
+      if (recognizer.modelType === "nemotron_asr") {
+        const latency = opts.nemotronAsrContextSize
+          ? `Context [${opts.nemotronAsrContextSize[0]}, ${opts.nemotronAsrContextSize[1]}]`
+          : `Delay ${opts.nemotronAsrDelayMs ?? nemotronAsrDefaults.delayMs} ms`;
+        return {
+          title: "Nemotron 3.5 ASR options",
+          summary: `Language: ${opts.nemotronAsrLanguage ?? nemotronAsrDefaults.language} · ${latency}`,
+        };
+      }
+      if (recognizer.modelType === "voxtral_realtime") {
+        return {
+          title: "Voxtral Realtime options",
+          summary: `Transcription delay: ${opts.voxtralDelayMs ?? voxtralDefaults.delayMs} ms`,
+        };
+      }
+      if (recognizer.modelType === "whisper") {
+        const hotwords = opts.whisperHotwords?.length ? ` · ${opts.whisperHotwords.length} hotwords` : "";
+        const prompt = opts.whisperPrompt ? " · prompt set" : "";
+        return {
+          title: "Whisper options",
+          summary: `Language: ${opts.whisperLanguage ?? "auto"} · Sensitivity: ${opts.whisperFrameThreshold ?? whisperDefaults.frameThreshold}${prompt}${hotwords}`,
+        };
+      }
+      if (recognizer.modelType === "nemotron_transcribe") {
+        const mode = transcriptSettings().nemotronMode;
+        const spec = opts.nemotronTranscribeSpeculative ? " · speculative" : "";
+        const hw = opts.nemotronTranscribeHotwords?.length
+          ? ` · ${opts.nemotronTranscribeHotwords.length} hotwords`
+          : "";
+        return {
+          title: "Nemotron 3.5 Transcribe options",
+          summary: `Mode: ${mode} · Language: ${opts.nemotronTranscribeLanguage ?? "auto"}${spec}${hw}`,
+        };
+      }
+      return undefined;
+    }
+    if (isSherpaWhisperArgs(recognizer.args)) {
+      return {
+        title: "Whisper options",
+        summary: `Language: ${opts.whisperLanguage ?? "auto"} (always transcribe)`,
+      };
+    }
+    const effectiveDecoding = opts.parakeetHotwords?.length
+      ? "modified_beam_search"
+      : (opts.parakeetDecoding ?? "greedy_search");
+    const hotwords = opts.parakeetHotwords?.length ? ` · ${opts.parakeetHotwords.length} hotwords` : "";
+    return {
+      title: "Parakeet options",
+      summary: `Decoding: ${effectiveDecoding}${hotwords}`,
+    };
+  }
+
+  async function pickSttLanguage(
+    title: string,
+    current: string,
+    optionsList: readonly SttLanguageOption[],
+    allowCustom: boolean,
+  ): Promise<string | undefined> {
+    const dialog = { signal: lifetime.signal };
+    while (!disposed) {
+      const choice = await relay.ui.select(
+        title,
+        [
+          ...optionsList.map((item) => ({
+            value: item.code,
+            label: `${item.label} (${item.code})${current === item.code ? " (selected)" : ""}`,
+          })),
+          ...(allowCustom ? [{ value: "custom", label: "Custom language code…" }] : []),
+        ],
+        dialog,
+      );
+      if (choice === undefined || disposed) return undefined;
+      if (choice !== "custom") return choice;
+      const entered = await relay.ui.input("Language code (e.g. en, en-US, de, or auto)", "e.g. en", {
+        ...dialog,
+        defaultValue: current,
+      });
+      if (entered === undefined || disposed) continue;
+      const parsed = parseLanguageCode(entered);
+      if (!parsed) {
+        relay.ui.toast("Enter 'auto' or a language code such as en, de, or en-US.", "warning");
+        continue;
+      }
+      return parsed;
+    }
+    return undefined;
+  }
+
+  async function configureSttOptions(nested = false): Promise<void> {
+    const dialog = { signal: lifetime.signal };
+    const recognizer = await activeRecognizer();
+    if (disposed) return;
+    if (!recognizer) {
+      relay.ui.toast("Select a speech-to-text model first with /voice models.", "warning");
+      return;
+    }
+    if (recognizer.backend === "mlx" && recognizer.modelType === "cohere_asr_v2") {
+      while (!disposed) {
+        const current = sttOptions();
+        const mode = current.cohereMode ?? cohereDefaults.mode;
+        const lang = current.cohereLanguage ?? cohereDefaults.language;
+        const item = await relay.ui.select(
+          "Cohere Transcribe options",
+          [
+            {
+              value: "mode",
+              label: `Transcript mode · ${mode}`,
+              description: "Clean strips fillers/stutters (recommended); verbatim keeps them",
+            },
+            {
+              value: "language",
+              label: `Language · ${lang}`,
+              description: "Default en; auto detects across 14 languages (explicit language is better for <4s clips)",
+            },
+            { value: "reset", label: "Reset to defaults", description: "Mode: clean · Language: en" },
+            ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("stt.cohere.mode");
+          storage.delete("stt.cohere.language");
+          applySttOptions();
+          relay.ui.toast("Cohere Transcribe options reset to defaults (clean, en).");
+        } else if (item === "mode") {
+          const picked = await relay.ui.select(
+            "Cohere transcript mode",
+            [
+              {
+                value: "clean",
+                label: `Clean (default)${mode === "clean" ? " (selected)" : ""}`,
+                description: "Removes fillers (uh/um) and repetitions for dictation",
+              },
+              {
+                value: "verbatim",
+                label: `Verbatim${mode === "verbatim" ? " (selected)" : ""}`,
+                description: "Preserves fillers and exact spoken disfluencies",
+              },
+            ],
+            dialog,
+          );
+          if (picked === "clean" || picked === "verbatim") {
+            if (picked === cohereDefaults.mode) storage.delete("stt.cohere.mode");
+            else storage.set("stt.cohere.mode", picked as CohereTranscriptMode);
+            applySttOptions();
+            relay.ui.toast(`Cohere transcript mode: ${picked}`);
+          }
+        } else if (item === "language") {
+          const picked = await pickSttLanguage("Cohere Transcribe language", lang, cohereLanguages, false);
+          if (picked) {
+            if (picked === cohereDefaults.language) storage.delete("stt.cohere.language");
+            else storage.set("stt.cohere.language", picked);
+            applySttOptions();
+            relay.ui.toast(`Cohere language: ${picked}`);
+          }
+        }
+        if (!nested) return;
+      }
+      return;
+    }
+
+    if (recognizer.backend === "mlx" && recognizer.modelType === "nemotron_asr") {
+      while (!disposed) {
+        const current = sttOptions();
+        const lang = current.nemotronAsrLanguage ?? nemotronAsrDefaults.language;
+        const delayMs = current.nemotronAsrDelayMs;
+        const ctx = current.nemotronAsrContextSize;
+        const item = await relay.ui.select(
+          "Nemotron 3.5 ASR Streaming options",
+          [
+            {
+              value: "language",
+              label: `Language · ${lang}`,
+              description: "Auto-detect or lock one of 32+ supported locales",
+            },
+            {
+              value: "delay",
+              label: `Transcription delay · ${delayMs !== undefined ? `${delayMs} ms` : ctx ? `from context [${ctx[0]}, ${ctx[1]}]` : `${nemotronAsrDefaults.delayMs} ms (default)`}`,
+              description: "Presets (80–1120 ms) or custom delay in ms",
+            },
+            {
+              value: "context",
+              label: `Attention context size · ${ctx ? `[${ctx[0]}, ${ctx[1]}]` : `[${nemotronAsrDefaults.contextSize[0]}, ${nemotronAsrDefaults.contextSize[1]}] (default)`}`,
+              description: "[left, right] in 80 ms frames (overrides delay when set)",
+            },
+            { value: "reset", label: "Reset to defaults", description: "Language: auto · Delay: 1120 ms ([56, 13])" },
+            ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("stt.nemotronAsr.language");
+          storage.delete("stt.nemotronAsr.delayMs");
+          storage.delete("stt.nemotronAsr.contextSize");
+          applySttOptions();
+          relay.ui.toast("Nemotron 3.5 ASR options reset to defaults.");
+        } else if (item === "language") {
+          const picked = await pickSttLanguage("Nemotron 3.5 ASR language", lang, nemotronAsrLanguages, true);
+          if (picked) {
+            if (picked === nemotronAsrDefaults.language) storage.delete("stt.nemotronAsr.language");
+            else storage.set("stt.nemotronAsr.language", picked);
+            applySttOptions();
+            relay.ui.toast(`Nemotron 3.5 ASR language: ${picked}`);
+          }
+        } else if (item === "delay") {
+          while (!disposed) {
+            const choice = await relay.ui.select(
+              "Nemotron 3.5 ASR transcription delay",
+              [
+                ...nemotronAsrDelayPresets.map((preset) => ({
+                  value: String(preset.ms),
+                  label: `${preset.label}${!ctx && (delayMs ?? nemotronAsrDefaults.delayMs) === preset.ms ? " (selected)" : ""}`,
+                })),
+                { value: "custom", label: "Custom · 80–2400 ms" },
+              ],
+              dialog,
+            );
+            if (choice === undefined || disposed) break;
+            const raw =
+              choice === "custom"
+                ? await relay.ui.input("Transcription delay in ms (80–2400)", "e.g. 320 or 560", {
+                    ...dialog,
+                    defaultValue: String(delayMs ?? nemotronAsrDefaults.delayMs),
+                  })
+                : choice;
+            if (raw === undefined || disposed) continue;
+            const parsed = parseSttDelayMs(raw);
+            if (parsed === undefined) {
+              relay.ui.toast("Enter a whole number from 80 to 2400 ms.", "warning");
+              continue;
+            }
+            storage.delete("stt.nemotronAsr.contextSize");
+            if (parsed === nemotronAsrDefaults.delayMs) storage.delete("stt.nemotronAsr.delayMs");
+            else storage.set("stt.nemotronAsr.delayMs", parsed);
+            applySttOptions();
+            relay.ui.toast(`Nemotron 3.5 ASR delay: ${parsed} ms`);
+            break;
+          }
+        } else if (item === "context") {
+          while (!disposed) {
+            const choice = await relay.ui.select(
+              "Nemotron 3.5 ASR attention context [left, right]",
+              [
+                ...nemotronAsrContextPresets.map((preset) => ({
+                  value: `${preset.value[0]},${preset.value[1]}`,
+                  label: `${preset.label}${ctx && ctx[0] === preset.value[0] && ctx[1] === preset.value[1] ? " (selected)" : ""}`,
+                })),
+                { value: "custom", label: "Custom · left, right (e.g. 70, 6)" },
+              ],
+              dialog,
+            );
+            if (choice === undefined || disposed) break;
+            const raw =
+              choice === "custom"
+                ? await relay.ui.input("Attention context size [left, right] in 80 ms frames", "e.g. 56, 6 or 70, 13", {
+                    ...dialog,
+                    defaultValue: ctx
+                      ? `${ctx[0]}, ${ctx[1]}`
+                      : `${nemotronAsrDefaults.contextSize[0]}, ${nemotronAsrDefaults.contextSize[1]}`,
+                  })
+                : choice;
+            if (raw === undefined || disposed) continue;
+            const parsed = parseAttContextSize(raw);
+            if (!parsed) {
+              relay.ui.toast("Enter two integers: left (1–256) and right (0–64), e.g. 56, 6.", "warning");
+              continue;
+            }
+            storage.delete("stt.nemotronAsr.delayMs");
+            storage.set("stt.nemotronAsr.contextSize", [...parsed]);
+            applySttOptions();
+            relay.ui.toast(`Nemotron 3.5 ASR context size: [${parsed[0]}, ${parsed[1]}]`);
+            break;
+          }
+        }
+        if (!nested) return;
+      }
+      return;
+    }
+
+    if (recognizer.backend === "mlx" && recognizer.modelType === "voxtral_realtime") {
+      while (!disposed) {
+        const currentDelay = sttOptions().voxtralDelayMs ?? voxtralDefaults.delayMs;
+        const choice = await relay.ui.select(
+          "Voxtral Realtime transcription delay",
+          [
+            ...voxtralDelayPresets.map((preset) => ({
+              value: String(preset.ms),
+              label: `${preset.label}${currentDelay === preset.ms ? " (selected)" : ""}`,
+            })),
+            { value: "custom", label: "Custom · 80–2400 ms" },
+            ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
+          ],
+          dialog,
+        );
+        if (!choice || choice === "back" || disposed) return;
+        const raw =
+          choice === "custom"
+            ? await relay.ui.input("Transcription delay in ms (80–2400)", "e.g. 480 or 960", {
+                ...dialog,
+                defaultValue: String(currentDelay),
+              })
+            : choice;
+        if (raw === undefined || disposed) continue;
+        const parsed = parseSttDelayMs(raw);
+        if (parsed === undefined) {
+          relay.ui.toast("Enter a whole number from 80 to 2400 ms.", "warning");
+          continue;
+        }
+        if (parsed === voxtralDefaults.delayMs) storage.delete("stt.voxtral.delayMs");
+        else storage.set("stt.voxtral.delayMs", parsed);
+        applySttOptions();
+        relay.ui.toast(`Voxtral transcription delay: ${parsed} ms`);
+        if (!nested) return;
+      }
+      return;
+    }
+
+    if (recognizer.backend === "mlx" && recognizer.modelType === "whisper") {
+      while (!disposed) {
+        const current = sttOptions();
+        const lang = current.whisperLanguage ?? whisperDefaults.language;
+        const ft = current.whisperFrameThreshold ?? whisperDefaults.frameThreshold;
+        const prompt = current.whisperPrompt;
+        const hotwords = current.whisperHotwords ?? [];
+        const item = await relay.ui.select(
+          "Whisper options (always transcribe)",
+          [
+            {
+              value: "language",
+              label: `Language · ${lang}`,
+              description: "Auto-detect or lock a specific spoken language",
+            },
+            {
+              value: "sensitivity",
+              label: `Streaming sensitivity · ${ft} frames`,
+              description: "AlignAtt frame threshold: lower is faster, higher is more stable (5–100)",
+            },
+            {
+              value: "prompt",
+              label: `Initial prompt · ${prompt ? terminalText(prompt).slice(0, 40) : "none"}`,
+              description: "Context sentence or technical style hint for decoding",
+            },
+            {
+              value: "hotwords",
+              label: `Hotwords · ${hotwords.length ? `${hotwords.length} term${hotwords.length === 1 ? "" : "s"}` : "none"}`,
+              description: "Comma-separated names, acronyms, or technical terms to bias",
+            },
+            {
+              value: "reset",
+              label: "Reset to defaults",
+              description: "Language: auto · Sensitivity: 25 · No prompt/hotwords",
+            },
+            ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("stt.whisper.language");
+          storage.delete("stt.whisper.frameThreshold");
+          storage.delete("stt.whisper.prompt");
+          storage.delete("stt.whisper.hotwords");
+          applySttOptions();
+          relay.ui.toast("Whisper options reset to defaults.");
+        } else if (item === "language") {
+          const picked = await pickSttLanguage("Whisper language", lang, whisperLanguages, true);
+          if (picked) {
+            if (picked === whisperDefaults.language) storage.delete("stt.whisper.language");
+            else storage.set("stt.whisper.language", picked);
+            applySttOptions();
+            relay.ui.toast(`Whisper language: ${picked}`);
+          }
+        } else if (item === "sensitivity") {
+          while (!disposed) {
+            const choice = await relay.ui.select(
+              "Whisper streaming sensitivity (AlignAtt frame threshold)",
+              [
+                ...whisperFrameThresholdPresets.map((preset) => ({
+                  value: String(preset.value),
+                  label: `${preset.label}${ft === preset.value ? " (selected)" : ""}`,
+                })),
+                { value: "custom", label: "Custom · 5–100 frames" },
+              ],
+              dialog,
+            );
+            if (choice === undefined || disposed) break;
+            const raw =
+              choice === "custom"
+                ? await relay.ui.input("AlignAtt frame threshold (5–100; default 25)", "e.g. 20 or 35", {
+                    ...dialog,
+                    defaultValue: String(ft),
+                  })
+                : choice;
+            if (raw === undefined || disposed) continue;
+            const parsed = parseWhisperFrameThreshold(raw);
+            if (parsed === undefined) {
+              relay.ui.toast("Enter a whole number from 5 to 100.", "warning");
+              continue;
+            }
+            if (parsed === whisperDefaults.frameThreshold) storage.delete("stt.whisper.frameThreshold");
+            else storage.set("stt.whisper.frameThreshold", parsed);
+            applySttOptions();
+            relay.ui.toast(`Whisper streaming sensitivity: ${parsed} frames`);
+            break;
+          }
+        } else if (item === "prompt") {
+          const entered = await relay.ui.input(
+            "Whisper initial prompt (blank to clear)",
+            "e.g. Relay, OpenTUI, TypeScript, Bitbucket",
+            { ...dialog, defaultValue: prompt ?? "" },
+          );
+          if (entered !== undefined && !disposed) {
+            const trimmed = entered.trim();
+            if (!trimmed) storage.delete("stt.whisper.prompt");
+            else storage.set("stt.whisper.prompt", trimmed);
+            applySttOptions();
+            relay.ui.toast(trimmed ? "Whisper prompt saved." : "Whisper prompt cleared.");
+          }
+        } else if (item === "hotwords") {
+          const entered = await relay.ui.input(
+            "Whisper hotwords (comma-separated; blank to clear)",
+            "e.g. OpenTUI, Relay, Bitbucket, TypeScript",
+            { ...dialog, defaultValue: hotwords.join(", ") },
+          );
+          if (entered !== undefined && !disposed) {
+            const parsed = parseHotwordsList(entered);
+            if (!parsed.length) storage.delete("stt.whisper.hotwords");
+            else storage.set("stt.whisper.hotwords", parsed);
+            applySttOptions();
+            relay.ui.toast(
+              parsed.length
+                ? `Whisper hotwords saved (${parsed.length} term${parsed.length === 1 ? "" : "s"}).`
+                : "Whisper hotwords cleared.",
+            );
+          }
+        }
+        if (!nested) return;
+      }
+      return;
+    }
+
+    if (recognizer.backend === "mlx" && recognizer.modelType === "nemotron_transcribe") {
+      while (!disposed) {
+        const current = sttOptions();
+        const mode = transcriptSettings().nemotronMode;
+        const lang = current.nemotronTranscribeLanguage ?? "auto";
+        const prompt = current.nemotronTranscribePrompt;
+        const hotwords = current.nemotronTranscribeHotwords ?? [];
+        const speculative = current.nemotronTranscribeSpeculative === true;
+        const item = await relay.ui.select(
+          "Nemotron 3.5 Transcribe options",
+          [
+            {
+              value: "mode",
+              label: `Output mode · ${mode}`,
+              description: "Plain text, speaker attribution, or style/event tags",
+            },
+            {
+              value: "language",
+              label: `Language · ${lang}`,
+              description: "Auto-detect or lock a specific language code",
+            },
+            {
+              value: "prompt",
+              label: `System prompt · ${prompt ? terminalText(prompt).slice(0, 40) : "none"}`,
+              description: "Optional context instruction for transcription",
+            },
+            {
+              value: "hotwords",
+              label: `Hotwords · ${hotwords.length ? `${hotwords.length} term${hotwords.length === 1 ? "" : "s"}` : "none"}`,
+              description: "Comma-separated domain terms to bias during decoding",
+            },
+            {
+              value: "speculative",
+              label: `Speculative drafting · ${speculative ? "On" : "Off"}`,
+              description: "MTP speculative decoding (requires retained MTP weights)",
+            },
+            { value: "reset", label: "Reset to defaults" },
+            ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("transcript.nemotronMode");
+          storage.delete("stt.nemotronTranscribe.language");
+          storage.delete("stt.nemotronTranscribe.prompt");
+          storage.delete("stt.nemotronTranscribe.hotwords");
+          storage.delete("stt.nemotronTranscribe.speculative");
+          session?.controls?.setTranscript(transcriptSettings());
+          applySttOptions();
+          relay.ui.toast("Nemotron 3.5 Transcribe options reset to defaults.");
+        } else if (item === "mode") {
+          const picked = await relay.ui.select(
+            "Nemotron 3.5 Transcribe mode",
+            [
+              { value: "plain", label: `Plain text${mode === "plain" ? " (selected)" : ""}` },
+              { value: "speakers", label: `Speaker attribution${mode === "speakers" ? " (selected)" : ""}` },
+              { value: "style", label: `Style cues${mode === "style" ? " (selected)" : ""}` },
+            ],
+            dialog,
+          );
+          if (picked === "plain" || picked === "speakers" || picked === "style") {
+            storage.set("transcript.nemotronMode", picked);
+            session?.controls?.setTranscript(transcriptSettings());
+            relay.ui.toast(`Nemotron 3.5 Transcribe mode: ${picked}`);
+          }
+        } else if (item === "language") {
+          const picked = await pickSttLanguage("Nemotron 3.5 Transcribe language", lang, whisperLanguages, true);
+          if (picked) {
+            if (picked === "auto") storage.delete("stt.nemotronTranscribe.language");
+            else storage.set("stt.nemotronTranscribe.language", picked);
+            applySttOptions();
+            relay.ui.toast(`Nemotron 3.5 Transcribe language: ${picked}`);
+          }
+        } else if (item === "prompt") {
+          const entered = await relay.ui.input(
+            "Nemotron 3.5 Transcribe system prompt (blank to clear)",
+            "e.g. Transcribe software engineering terms accurately.",
+            { ...dialog, defaultValue: prompt ?? "" },
+          );
+          if (entered !== undefined && !disposed) {
+            const trimmed = entered.trim();
+            if (!trimmed) storage.delete("stt.nemotronTranscribe.prompt");
+            else storage.set("stt.nemotronTranscribe.prompt", trimmed);
+            applySttOptions();
+            relay.ui.toast(trimmed ? "System prompt saved." : "System prompt cleared.");
+          }
+        } else if (item === "hotwords") {
+          const entered = await relay.ui.input(
+            "Nemotron 3.5 Transcribe hotwords (comma-separated; blank to clear)",
+            "e.g. OpenTUI, Relay, Bitbucket",
+            { ...dialog, defaultValue: hotwords.join(", ") },
+          );
+          if (entered !== undefined && !disposed) {
+            const parsed = parseHotwordsList(entered);
+            if (!parsed.length) storage.delete("stt.nemotronTranscribe.hotwords");
+            else storage.set("stt.nemotronTranscribe.hotwords", parsed);
+            applySttOptions();
+            relay.ui.toast(
+              parsed.length
+                ? `Hotwords saved (${parsed.length} term${parsed.length === 1 ? "" : "s"}).`
+                : "Hotwords cleared.",
+            );
+          }
+        } else if (item === "speculative") {
+          const picked = await relay.ui.select(
+            "Speculative drafting (MTP)",
+            [
+              { value: "on", label: `On${speculative ? " (selected)" : ""}` },
+              { value: "off", label: `Off (default)${speculative ? "" : " (selected)"}` },
+            ],
+            dialog,
+          );
+          if (picked === "on" || picked === "off") {
+            if (picked === "on") storage.set("stt.nemotronTranscribe.speculative", true);
+            else storage.delete("stt.nemotronTranscribe.speculative");
+            applySttOptions();
+            relay.ui.toast(`Speculative drafting: ${picked}`);
+          }
+        }
+        if (!nested) return;
+      }
+      return;
+    }
+
+    if (recognizer.backend === "sherpa" && isSherpaWhisperArgs(recognizer.args)) {
+      while (!disposed) {
+        const lang = sttOptions().whisperLanguage ?? whisperDefaults.language;
+        const item = await relay.ui.select(
+          "Sherpa Whisper options (always transcribe)",
+          [
+            {
+              value: "language",
+              label: `Language · ${lang}`,
+              description: "Auto-detect or lock a language (multilingual models; .en checkpoints are English-only)",
+            },
+            { value: "reset", label: "Reset to default", description: "Language: auto" },
+            ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("stt.whisper.language");
+          applySttOptions();
+          relay.ui.toast("Whisper language reset to auto.");
+        } else if (item === "language") {
+          const picked = await pickSttLanguage("Whisper language", lang, whisperLanguages, true);
+          if (picked) {
+            if (picked === whisperDefaults.language) storage.delete("stt.whisper.language");
+            else storage.set("stt.whisper.language", picked);
+            applySttOptions();
+            relay.ui.toast(`Whisper language: ${picked}`);
+          }
+        }
+        if (!nested) return;
+      }
+      return;
+    }
+
+    if (recognizer.backend === "sherpa") {
+      while (!disposed) {
+        const current = sttOptions();
+        const decoding = current.parakeetDecoding ?? "greedy_search";
+        const hotwords = current.parakeetHotwords ?? [];
+        const item = await relay.ui.select(
+          "Sherpa Parakeet options (always transcribe)",
+          [
+            {
+              value: "decoding",
+              label: `Decoding method · ${hotwords.length ? "modified_beam_search (for hotwords)" : decoding}`,
+              description: "greedy_search (fastest) or modified_beam_search (required for hotwords)",
+            },
+            {
+              value: "hotwords",
+              label: `Hotwords · ${hotwords.length ? `${hotwords.length} term${hotwords.length === 1 ? "" : "s"}` : "none"}`,
+              description: "Comma-separated terms boosted via --hotwords-file (enables modified_beam_search)",
+            },
+            { value: "reset", label: "Reset to defaults", description: "Decoding: greedy_search · No hotwords" },
+            ...(nested ? [{ value: "back", label: "Back to speech-to-text" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("stt.parakeet.decoding");
+          storage.delete("stt.parakeet.hotwords");
+          applySttOptions();
+          relay.ui.toast("Parakeet options reset to defaults.");
+        } else if (item === "decoding") {
+          const picked = await relay.ui.select(
+            "Parakeet decoding method",
+            parakeetDecodingMethods.map((method) => ({
+              value: method.value,
+              label: `${method.label}${decoding === method.value ? " (selected)" : ""}`,
+              description: method.description,
+            })),
+            dialog,
+          );
+          if (picked === "greedy_search" || picked === "modified_beam_search") {
+            if (picked === "greedy_search") storage.delete("stt.parakeet.decoding");
+            else storage.set("stt.parakeet.decoding", picked as ParakeetDecodingMethod);
+            applySttOptions();
+            relay.ui.toast(`Parakeet decoding method: ${picked}`);
+          }
+        } else if (item === "hotwords") {
+          const entered = await relay.ui.input(
+            "Parakeet hotwords (comma-separated; blank to clear)",
+            "e.g. OpenTUI, Relay, Bitbucket",
+            { ...dialog, defaultValue: hotwords.join(", ") },
+          );
+          if (entered !== undefined && !disposed) {
+            const parsed = parseHotwordsList(entered);
+            if (!parsed.length) storage.delete("stt.parakeet.hotwords");
+            else storage.set("stt.parakeet.hotwords", parsed);
+            applySttOptions();
+            relay.ui.toast(
+              parsed.length
+                ? `Parakeet hotwords saved (${parsed.length} term${parsed.length === 1 ? "" : "s"}; using modified_beam_search).`
+                : "Parakeet hotwords cleared.",
+            );
+          }
+        }
+        if (!nested) return;
+      }
+      return;
+    }
+
+    relay.ui.toast("The current speech-to-text model has no additional model-specific options.");
   }
 
   async function changeModels(action: () => Promise<void>): Promise<void> {
@@ -1410,142 +3485,142 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     }
   }
 
-  async function chooseDownloads() {
-    const root = voiceModelRoot();
-    const installed = new Set(await listVoiceModels(root));
-    const available = voiceModelCatalog.filter(({ id }) => !installed.has(join(root, id)));
-    const selected = new Set<string>();
-    if (disposed) return;
-    if (!available.length) {
-      relay.ui.toast("All voice models are installed. Use /voice models to select one.");
-      return;
-    }
-    while (!disposed) {
-      const count = selected.size;
-      const choice = await relay.ui.select(
-        `Select voice models (${count} selected)`,
-        [
-          ...(count
-            ? [
-                {
-                  value: startDownloads,
-                  label: `Start ${count} download${count === 1 ? "" : "s"}`,
-                  description: "Download the selected models",
-                },
-              ]
-            : []),
-          ...available.map(({ id, label, description }) => ({
-            value: id,
-            label: `[${selected.has(id) ? "x" : " "}] ${label}`,
-            description,
-          })),
-        ],
-        { signal: lifetime.signal },
-      );
-      if (!choice || disposed) return;
-      if (choice === startDownloads && count) return available.filter(({ id }) => selected.has(id));
-      if (!available.some(({ id }) => id === choice)) return;
-      if (!selected.delete(choice)) selected.add(choice);
-    }
-  }
-
-  async function downloadModels(threadId: string | null) {
-    const selected = (await chooseDownloads()) ?? [];
-    if (!selected.length || disposed) return;
-    const active = new Map<string, string>();
-    const failures: string[] = [];
-    let next = 0;
-    let finished = 0;
+  async function runModelDownload<T>(
+    id: string,
+    label: string,
+    threadId: string | null,
+    download: (onProgress: (progress: VoiceModelDownloadProgress) => void) => Promise<T>,
+  ): Promise<T | undefined> {
     let widget: RelayWidgetHandle | undefined;
-    function showProgress() {
-      if (disposed) return;
+    let status = "";
+    let lastUpdate = -Infinity;
+    const update = (text: string) => {
+      if (disposed || status === text) return;
+      status = text;
       const lines = [
-        {
-          text: `Voice models · ${finished}/${selected.length} finished${next < selected.length ? ` · ${selected.length - next} queued` : ""}`,
-          bold: true,
-        },
-        ...Array.from(active, ([id, progress]) => ({ text: `${id}: ${progress}` })),
+        { text: `Downloading voice model · ${terminalText(label)}`, bold: true },
+        { text: `${terminalText(id)}: ${text}` },
       ];
       // ChatRoute tracks widget entries by identity. Replace the entry so Solid repaints the snapshot.
       widget = relay.ui.setWidget(downloadProgressKey, { placement: "aboveEditor", render: () => lines });
-    }
-
-    async function downloadOne(offer: (typeof selected)[number]) {
-      if (lifetime.signal.aborted) return;
-      next++;
-      let lastUpdate = -Infinity;
-      const update = (text: string) => {
-        if (!disposed && active.get(offer.id) !== text) {
-          active.set(offer.id, text);
-          showProgress();
-        }
-      };
-      const onProgress = (progress: VoiceModelDownloadProgress) => {
-        if (progress.phase === "downloading") {
-          const now = performance.now();
-          if (progress.bytes > 0 && progress.bytes < progress.totalBytes && now - lastUpdate < 200) return;
-          if (progress.bytes > 0) lastUpdate = now;
+    };
+    const onProgress = (progress: VoiceModelDownloadProgress) => {
+      if (progress.phase === "downloading") {
+        const now = performance.now();
+        if (
+          progress.bytes > 0 &&
+          (progress.totalBytes === 0 || progress.bytes < progress.totalBytes) &&
+          now - lastUpdate < 200
+        )
+          return;
+        if (progress.bytes > 0) lastUpdate = now;
+        const mib = (progress.bytes / (1024 * 1024)).toFixed(1);
+        if (progress.totalBytes > 0) {
           const percent = Math.floor((progress.bytes * 100) / progress.totalBytes);
-          const mib = (progress.bytes / (1024 * 1024)).toFixed(1);
           update(`Downloading ${percent}% (${mib} MiB)`);
         } else {
-          update(
-            progress.phase === "verifying"
-              ? "Verifying checksum"
-              : progress.phase === "extracting"
-                ? "Extracting"
-                : "Installing",
-          );
+          update(`Downloading (${mib} MiB)`);
         }
-      };
-      update("Connecting…");
-      try {
-        await downloadVoiceModel(offer.id, lifetime.signal, undefined, undefined, onProgress);
-      } catch (error) {
-        if (!disposed)
-          failures.push(`${offer.id}: ${terminalText(error instanceof Error ? error.message : String(error))}`);
-      } finally {
-        active.delete(offer.id);
-        finished++;
-        if (finished < selected.length) showProgress();
+      } else {
+        update(
+          progress.phase === "verifying"
+            ? "Verifying checksum"
+            : progress.phase === "extracting"
+              ? "Extracting"
+              : "Installing",
+        );
       }
-    }
-
+    };
+    update("Connecting…");
     try {
-      await runEffect(
-        Effect.forEach(
-          selected,
-          (offer) =>
-            Effect.tryPromise({
-              try: () => downloadOne(offer),
-              catch: (cause) => new RelayError({ message: `Could not run download for ${offer.id}`, cause }),
-            }),
-          { concurrency: downloadConcurrency, discard: true },
-        ),
-      );
+      return await download(onProgress);
+    } catch (error) {
+      if (!disposed) {
+        const detail = `${terminalText(id)}: ${terminalText(error instanceof Error ? error.message : String(error))}`;
+        const summary = `Voice model download failed for ${terminalText(label)}.`;
+        const detailsInChat = relay.ui.addChatBlock({
+          ...(threadId ? { threadId } : {}),
+          blockType: "warning",
+          content: `${summary}\n${detail}`,
+        });
+        relay.ui.toast(`${summary}${detailsInChat ? " See chat for details." : ` ${detail}`}`, "warning", 12_000);
+      }
+      return undefined;
     } finally {
       widget?.dispose();
     }
-    if (disposed) return;
-    const succeeded = selected.length - failures.length;
-    const result = `Voice models: ${succeeded} of ${selected.length} downloaded.${failures.length ? ` ${failures.length} failed.` : ""}`;
-    const selectHint = succeeded ? " Use /voice models to select one." : "";
-    const detailsInChat =
-      failures.length &&
-      relay.ui.addChatBlock({
-        ...(threadId ? { threadId } : {}),
-        blockType: "warning",
-        content: [result, ...failures].join("\n"),
-      });
-    relay.ui.toast(
-      `${result}${detailsInChat ? " See chat for details." : failures[0] ? ` ${failures[0]}` : ""}${selectHint}`,
-      failures.length ? "warning" : "info",
-      12_000,
-    );
   }
 
   function ttsLabel(options: QwenVoice): string {
-    return `Qwen3-TTS ${options.size.toUpperCase()} ${options.reference ? "Base" : "CustomVoice"}`;
+    return ttsEngineLabel(options.engine ?? "qwen", options.size, Boolean(options.reference));
+  }
+
+  function ttsStatusDetails(options: QwenVoice, saved?: DesignedSpeaker): string {
+    const engine = options.engine ?? "qwen";
+    if (engine === "tiny-voca") {
+      const voice = tinyVocaVoices.find(({ id }) => id === options.speaker);
+      const extras: string[] = [];
+      const pitchShift = options.pitchShift ?? tinyVocaDefaults.pitchShift;
+      const pitchRange = options.pitchRange ?? tinyVocaDefaults.pitchRange;
+      const pauseMs = options.pauseMs ?? tinyVocaDefaults.pauseMs;
+      if (pitchShift !== tinyVocaDefaults.pitchShift)
+        extras.push(`pitch ${pitchShift > 0 ? `+${pitchShift}` : pitchShift} st`);
+      if (pitchRange !== tinyVocaDefaults.pitchRange) extras.push(`range ${pitchRange}×`);
+      if (pauseMs !== tinyVocaDefaults.pauseMs) extras.push(`pause ${pauseMs} ms`);
+      return [
+        voice ? `${voice.label} (${voice.id})` : (options.speaker ?? tinyVocaDefaults.voice),
+        `${options.speed ?? 1}×`,
+        ...extras,
+      ].join(" · ");
+    }
+    if (engine === "kokoro") {
+      const voice = kokoroVoices.find(({ id }) => id === options.speaker);
+      return `${voice ? `${voice.label} (${voice.id})` : (options.speaker ?? kokoroDefaults.voice)} · ${options.speed ?? 1}×`;
+    }
+    if (engine === "nano-edge") {
+      const voice = nanoEdgeVoices.find(({ id }) => id === options.speaker);
+      const seed = options.seed ?? nanoEdgeDefaults.seed;
+      return [
+        voice ? `${voice.label} (${voice.id})` : (options.speaker ?? nanoEdgeDefaults.voice),
+        `${options.speed ?? 1}×`,
+        ...(seed !== nanoEdgeDefaults.seed ? [`seed ${seed}`] : []),
+      ].join(" · ");
+    }
+    if (engine === "audio8") {
+      const doSample = options.doSample ?? audio8Defaults.doSample;
+      const temp = options.temperature ?? audio8Defaults.temperature;
+      const topP = options.topP ?? audio8Defaults.topP;
+      const topK = options.topK ?? audio8Defaults.topK;
+      const extras: string[] = [];
+      if (!doSample) {
+        extras.push("greedy");
+      } else {
+        if (temp !== audio8Defaults.temperature) extras.push(`temp ${temp}`);
+        if (topP !== audio8Defaults.topP) extras.push(`top-p ${topP}`);
+        if (topK !== audio8Defaults.topK) extras.push(`top-k ${topK}`);
+      }
+      if (options.seed !== undefined) extras.push(`seed ${options.seed}`);
+      const speakerLabel = saved
+        ? terminalText(saved.label)
+        : options.reference
+          ? `local:${terminalText(basename(options.reference))}`
+          : "default (no reference)";
+      return [speakerLabel, `${options.speed ?? 1}×`, ...extras].join(" · ");
+    }
+    const extras: string[] = [];
+    if (options.temperature !== undefined && options.temperature !== qwenPlaybackDefaults.temperature)
+      extras.push(`temp ${options.temperature}`);
+    if (options.topP !== undefined && options.topP !== qwenPlaybackDefaults.topP) extras.push(`top-p ${options.topP}`);
+    if (options.topK !== undefined && options.topK !== qwenPlaybackDefaults.topK) extras.push(`top-k ${options.topK}`);
+    if (options.repetitionPenalty !== undefined && options.repetitionPenalty !== qwenPlaybackDefaults.repetitionPenalty)
+      extras.push(`rep ${options.repetitionPenalty}`);
+    if (options.stream === false) extras.push("stream off");
+    else if (
+      options.streamingInterval !== undefined &&
+      options.streamingInterval !== qwenPlaybackDefaults.streamingInterval
+    )
+      extras.push(`chunk ${options.streamingInterval} s`);
+    return [terminalText(saved?.label ?? options.speaker ?? "Aiden"), `${options.speed ?? 1}×`, ...extras].join(" · ");
   }
 
   function stop(show = false): void {
@@ -1705,7 +3780,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     stop();
   });
 
-  async function start(threadId: string): Promise<void> {
+  async function start(threadId: string, overrides?: { muted?: boolean; spokenReplies?: boolean }): Promise<void> {
     if (process.platform !== "darwin" || process.arch !== "arm64") {
       relay.ui.toast("Qwen3-TTS voice requires Apple Silicon and native arm64 Relay.", "warning");
       return;
@@ -1714,8 +3789,8 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       controller: new AbortController(),
       threadId,
       reduceNoise: storage.get("reduceNoise") === true,
-      muted: false,
-      spokenReplies: storage.get("spokenReplies") !== false,
+      muted: overrides?.muted ?? false,
+      spokenReplies: overrides?.spokenReplies ?? storage.get("spokenReplies") !== false,
       speechRevision: 0,
     };
     session = current;
@@ -1733,19 +3808,33 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         relay.ui.toast(`No voice model found. ${modelHelp}`, "warning");
         return;
       }
-      const selected = storage.get("qwen.speaker");
-      const saved = (await designedSpeakers()).find(({ id }) => id === selected);
+      const engine = configuredEngine();
+      const designId = selectedDesignId(engine);
+      const saved = designId ? (await designedSpeakers()).find(({ id }) => id === designId) : undefined;
       if (signal.aborted || disposed || session !== current) return;
-      if (typeof selected === "string" && /^[0-9a-f-]{36}$/u.test(selected) && !saved) {
-        relay.ui.toast("Saved voice reference is missing. Using Aiden instead.", "warning");
+      if (designId && !saved) {
+        relay.ui.toast(
+          engine === "audio8"
+            ? "Saved voice reference is missing. Using Audio8 default voice instead."
+            : "Saved voice reference is missing. Using Aiden instead.",
+          "warning",
+        );
       }
-      const tone = configuredTone();
       const micName = microphone();
-      const threshold = speechThreshold();
-      const bargeIn = storage.get("capture.bargeIn") !== false;
+      const initialThreshold = speechThreshold();
+      const initialBargeIn = storage.get("capture.bargeIn") !== false;
 
       current.recognitionModel = model;
-      current.playback ??= playback(saved);
+      let resolvedPlayback = current.playback ?? playback(saved);
+      if (engine === "audio8" && storage.get("audio8.speaker") === "local" && resolvedPlayback.reference) {
+        const refInfo = await stat(resolvedPlayback.reference).catch(() => undefined);
+        if (signal.aborted || disposed || session !== current) return;
+        if (!refInfo?.isFile() || refInfo.size <= 0) {
+          relay.ui.toast("Saved local reference audio file is missing. Using Audio8 default voice instead.", "warning");
+          resolvedPlayback = { ...resolvedPlayback, reference: undefined, referenceText: undefined };
+        }
+      }
+      current.playback = resolvedPlayback;
       const initialPlayback = current.playback;
       await runLocalVoice(
         {
@@ -1753,10 +3842,11 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           reduceNoise: current.reduceNoise,
           playback: current.playback,
           micName,
-          threshold,
-          bargeIn,
+          threshold: initialThreshold,
+          bargeIn: initialBargeIn,
           spokenReplies: current.spokenReplies,
           transcript: transcriptSettings(),
+          sttOptions: sttOptions(),
         },
         {
           started: (controls) => {
@@ -1765,10 +3855,19 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             if (current.playback && current.playback !== initialPlayback) controls.setPlayback(current.playback);
             controls.setMuted(current.muted);
             controls.setSpokenReplies(current.spokenReplies);
+            controls.setThreshold(speechThreshold());
+            controls.setBargeIn(storage.get("capture.bargeIn") !== false);
+            controls.setTranscript(transcriptSettings());
+            controls.setSttOptions(sttOptions());
             showVoiceControls(current);
             relay.ui.setEditorStatus("voice", undefined);
+            const preferred = storage.get("preferred");
+            if (typeof preferred === "string" && preferred && preferred !== current.recognitionModel) {
+              void applyRecognitionModel(preferred, `Voice model: ${modelLabel(preferred)}`);
+            }
+            const out = outputDevice();
             relay.ui.toast(
-              `Voice on · ${modelLabel(model)} · mic: ${terminalText(micName ?? "system default")}`,
+              `Voice on · ${modelLabel(model)} · mic: ${terminalText(micName ?? "system default")}${out ? ` · output: ${terminalText(out)}` : ""}`,
               "info",
               7000,
             );
@@ -1817,7 +3916,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           inputLevel: (rms) => {
             if (signal.aborted || current.muted) return;
             const level = rms < 33 ? "<−60" : String(voiceLevelDb(rms));
-            const meter = `Mic ${level} / ${voiceLevelDb(threshold)} dBFS`;
+            const meter = `Mic ${level} / ${voiceLevelDb(speechThreshold())} dBFS`;
             relay.ui.setEditorStatus("voice-mic", meter);
           },
           stage: (stage) => {
@@ -1897,7 +3996,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
                 queueIfBusy: false,
                 waitForTurn: true,
                 systemReminders: [
-                  voiceReplyReminder(tone),
+                  voiceReplyReminder(configuredTone()),
                   ...voiceCutoffReminder(cutoff),
                   ...(cues
                     ? [`Optional speech metadata (approximate; do not assume emotion or identity): ${cues}`]
@@ -1981,7 +4080,8 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     async run(args, ctx) {
       const [action = "", ...rest] = args.trim().split(/\s+/);
       if (action === "status") {
-        const saved = (await designedSpeakers()).find(({ id }) => id === storage.get("qwen.speaker"));
+        const designId = selectedDesignId();
+        const saved = designId ? (await designedSpeakers()).find(({ id }) => id === designId) : undefined;
         if (disposed) return;
         const models = await installedModels();
         if (disposed) return;
@@ -1990,16 +4090,21 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         const stt = active ?? configured;
         const options = session?.playback ?? playback(saved);
         const next = active && configured && active !== configured ? ` · next start: ${modelLabel(configured)}` : "";
+        const micLabel = terminalText(microphone() ?? "system default");
+        const outLabel = terminalText(outputDevice() ?? "system default");
         relay.ui.toast(
           `Voice ${session?.controls ? "on" : session ? "starting" : "off"} · noise reduction configured ${storage.get("reduceNoise") === true ? "on" : "off"} · auto-submit ${autoSubmit() ? "on" : "off"}\n` +
             `Mic: ${session?.controls ? (session.muted ? "Muted" : "Listening") : "Inactive"} · Spoken replies ${(session?.spokenReplies ?? storage.get("spokenReplies") !== false) ? "on" : "off"}\n` +
+            `Input: ${micLabel} · Output: ${outLabel}\n` +
             `STT: ${stt ? modelLabel(stt) : "No model selected"}${next}\n` +
-            `TTS: ${ttsLabel(options)} · ${terminalText(saved?.label ?? options.speaker ?? "Aiden")} · ${options.speed ?? 1}× · ${configuredTone().label} wording`,
+            `TTS: ${ttsLabel(options)} · ${ttsStatusDetails(options, saved)} · ${configuredTone().label} wording`,
           "info",
           8000,
         );
       } else if (action === "mic" && rest.length <= 1) {
         await setMicrophone(rest[0] ?? "");
+      } else if (action === "output" && rest.length <= 1) {
+        await setOutputDevice(rest[0] ?? "");
       } else if (action === "sensitivity" && rest.length <= 1) {
         await setSensitivity(rest[0]);
       } else if ((action === "mute" || action === "replies") && rest.length <= 1) {
@@ -2013,7 +4118,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           if (action === "replies") {
             const enabled = value ? value === "on" : storage.get("spokenReplies") === false;
             storage.set("spokenReplies", enabled);
-            relay.ui.toast(`Spoken replies ${enabled ? "on" : "off"} for the next voice session`);
+            relay.ui.toast(`Spoken replies ${enabled ? "on" : "off"}`);
           } else relay.ui.toast("Start /voice on first.", "warning");
           return;
         }
@@ -2058,19 +4163,24 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           return;
         }
         const enabled = storage.get("capture.bargeIn") !== false;
+        session?.controls?.setBargeIn(enabled);
         relay.ui.toast(
-          `Barge-in ${enabled ? "on: speaking interrupts a reply" : "off: Relay ignores microphone speech until the reply finishes"}.${nextActivation()}`,
+          `Barge-in ${enabled ? "on: speaking interrupts a reply" : "off: Relay ignores microphone speech until the reply finishes"}.`,
           "info",
           8000,
         );
       } else if (action === "test") {
         await testPlayback(ctx.threadId);
       } else if (action === "speaker") {
-        await setSpeaker(rest.join(" "));
+        await setSpeaker(rest.join(" "), false, ctx.cwd);
       } else if (action === "speed" && rest.length <= 1) {
         await setSpeed(rest[0]);
+      } else if (action === "stt-options" && rest.length === 0) {
+        await configureSttOptions();
       } else if (action === "synthesis" && rest.length <= 1) {
         await setSynthesis(rest[0]);
+      } else if (action === "tts-options" && rest.length === 0) {
+        await configureTtsOptions(false, ctx.cwd);
       } else if (action === "language" && rest.length <= 1) {
         await setLanguage(rest[0]);
       } else if (action === "delivery") {
@@ -2097,20 +4207,16 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         if (rest.length) storage.set("reduceNoise", rest[0] === "on");
         const configured = storage.get("reduceNoise") === true;
         const setting = configured ? "on" : "off";
-        const when = session
-          ? session.reduceNoise === configured
-            ? " for this voice session"
-            : ` next session (currently ${session.reduceNoise ? "on" : "off"}; restart voice to apply)`
-          : " for the next voice session";
+        if (session && session.reduceNoise !== configured) await restartActiveSession();
         relay.ui.toast(
-          `Mic noise reduction ${setting}${when}. ${noiseHelp} ${configured ? "Disable: /voice noise off." : "Enable: /voice noise on."}`,
+          `Mic noise reduction ${setting}. ${noiseHelp} ${configured ? "Disable: /voice noise off." : "Enable: /voice noise on."}`,
           "info",
           15_000,
         );
       } else if (action === "models") {
         await changeModels(() => manageModels(ctx.cwd, ctx.threadId));
       } else if (action === "download" || action === "available") {
-        await changeModels(() => downloadModels(ctx.threadId));
+        await changeModels(() => manageModels(ctx.cwd, ctx.threadId));
       } else if (action === "remove") {
         await changeModels(removeModel);
       } else if (action === "add") {
@@ -2118,99 +4224,355 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       } else if (action === "transcript") {
         await configureTranscript();
       } else if (action === "settings") {
+        const dialog = { signal: lifetime.signal };
+        const speakerSummary = (options: QwenVoice, saved?: DesignedSpeaker): string => {
+          const engine = options.engine ?? "qwen";
+          if (engine === "tiny-voca") {
+            return tinyVocaVoices.find(({ id }) => id === options.speaker)?.label ?? options.speaker ?? "Assistant (F)";
+          }
+          if (engine === "kokoro") {
+            return kokoroVoices.find(({ id }) => id === options.speaker)?.label ?? options.speaker ?? "Heart (F)";
+          }
+          if (engine === "nano-edge") {
+            return nanoEdgeVoices.find(({ id }) => id === options.speaker)?.label ?? options.speaker ?? "Heart (F)";
+          }
+          if (engine === "audio8") {
+            return saved
+              ? terminalText(saved.label)
+              : options.reference
+                ? `Local: ${terminalText(basename(options.reference))}`
+                : "Default (no reference)";
+          }
+          return saved
+            ? terminalText(saved.label)
+            : (qwenSpeakers.find(({ id }) => id === options.speaker)?.label ?? "Aiden");
+        };
+        const toggleSetting = async (
+          key: "noise" | "barge-in" | "replies" | "mute",
+          title: string,
+          enabled: boolean,
+          backLabel: string,
+          onDescription?: string,
+        ) => {
+          const value = await relay.ui.select(
+            title,
+            [
+              { value: "on", label: `On${enabled ? " (selected)" : ""}`, description: onDescription },
+              { value: "off", label: `Off${enabled ? "" : " (selected)"}` },
+              { value: "back", label: backLabel },
+            ],
+            dialog,
+          );
+          if (!disposed && (value === "on" || value === "off")) await voiceCommand.run(`${key} ${value}`, ctx);
+        };
+        const speechToTextMenu = async () => {
+          while (!disposed) {
+            const models = await installedModels();
+            const recognizer = await activeRecognizer();
+            if (disposed) return;
+            const stt = session?.recognitionModel ?? preferredModel(models);
+            const transcript = transcriptSettings();
+            const modelOpts = sttOptionsSummary(recognizer, sttOptions());
+            const choice = await relay.ui.select(
+              "Speech-to-text settings",
+              [
+                {
+                  value: "models",
+                  label: "Model",
+                  description: stt ? modelLabel(stt) : "None selected · download or add a model",
+                },
+                ...(modelOpts
+                  ? [
+                      {
+                        value: "stt-options",
+                        label: modelOpts.title,
+                        description: modelOpts.summary,
+                      },
+                    ]
+                  : []),
+                {
+                  value: "transcript",
+                  label: "Transcript processing",
+                  description: `Cleanup: ${transcript.cleanup ?? "Off"} · Pause: ${transcript.pauseMs} ms`,
+                },
+                {
+                  value: "auto-submit",
+                  label: `Auto-submit transcripts · ${autoSubmit() ? "On" : "Off"}`,
+                  description: autoSubmit() ? "Send after a pause" : "Add to draft before sending",
+                },
+                { value: "back", label: "Back to voice settings" },
+              ],
+              dialog,
+            );
+            if (disposed || !choice || choice === "back") return;
+            if (choice === "models") await changeModels(() => manageModels(ctx.cwd, ctx.threadId, true));
+            else if (choice === "stt-options") await configureSttOptions(true);
+            else if (choice === "transcript") await configureTranscript(true);
+            else if (choice === "auto-submit") {
+              const enabled = autoSubmit();
+              const value = await relay.ui.select(
+                "Auto-submit transcripts",
+                [
+                  { value: "on", label: `On · Send after a pause${enabled ? " (selected)" : ""}` },
+                  { value: "off", label: `Off · Add to draft${enabled ? "" : " (selected)"}` },
+                  { value: "back", label: "Back to speech-to-text" },
+                ],
+                dialog,
+              );
+              if (!disposed && (value === "on" || value === "off")) await voiceCommand.run(`auto-submit ${value}`, ctx);
+            }
+          }
+        };
+        const customVoicesMenu = async () => {
+          while (!disposed) {
+            const designs = await designedSpeakers();
+            if (disposed) return;
+            const choice = await relay.ui.select(
+              "Custom voices",
+              [
+                { value: "design", label: "Design a custom voice" },
+                ...(designs.length
+                  ? [
+                      { value: "edit-speaker", label: "Edit a custom voice" },
+                      { value: "forget-speaker", label: "Remove a custom voice" },
+                    ]
+                  : []),
+                { value: "back", label: "Back to text-to-speech" },
+              ],
+              dialog,
+            );
+            if (disposed || !choice || choice === "back") return;
+            if (choice === "design" || choice === "edit-speaker")
+              await createDesign(choice === "design" ? "create" : "edit", true);
+            else if (choice === "forget-speaker") await forgetSpeaker();
+          }
+        };
+        const textToSpeechMenu = async () => {
+          while (!disposed) {
+            const engine = configuredEngine();
+            const designId = selectedDesignId(engine);
+            const designs = engine === "qwen" || engine === "audio8" ? await designedSpeakers() : [];
+            if (disposed) return;
+            const saved = designId ? designs.find(({ id }) => id === designId) : undefined;
+            const currentPlayback = playback(saved);
+            const supportsDelivery = engine === "qwen" && (currentPlayback.size === "1.7b" || Boolean(designId));
+            const supportsDesigns = engine === "qwen" || engine === "audio8";
+            const repliesOn = (session?.spokenReplies ?? storage.get("spokenReplies") !== false) === true;
+            const engineOptions =
+              engine === "qwen"
+                ? [
+                    {
+                      value: "language",
+                      label: "Spoken language",
+                      description: currentPlayback.language ?? "auto",
+                    },
+                    ...(supportsDelivery
+                      ? [
+                          {
+                            value: "delivery",
+                            label: "Vocal delivery",
+                            description: currentPlayback.delivery ? terminalText(currentPlayback.delivery) : "default",
+                          },
+                        ]
+                      : []),
+                    {
+                      value: "tts-options",
+                      label: "Sampling & streaming",
+                      description: `Temp ${currentPlayback.temperature ?? qwenPlaybackDefaults.temperature} · top-p ${currentPlayback.topP ?? qwenPlaybackDefaults.topP} · top-k ${currentPlayback.topK ?? qwenPlaybackDefaults.topK} · rep ${currentPlayback.repetitionPenalty ?? qwenPlaybackDefaults.repetitionPenalty} · ${currentPlayback.stream === false ? "stream off" : `stream ${currentPlayback.streamingInterval ?? qwenPlaybackDefaults.streamingInterval} s`}`,
+                    },
+                  ]
+                : engine === "tiny-voca"
+                  ? [
+                      {
+                        value: "tts-options",
+                        label: "Tiny Voca voice controls",
+                        description: `Pitch shift ${currentPlayback.pitchShift ?? 0} st · pitch range ${currentPlayback.pitchRange ?? 1}× · pause ${currentPlayback.pauseMs ?? tinyVocaDefaults.pauseMs} ms`,
+                      },
+                    ]
+                  : engine === "nano-edge"
+                    ? [
+                        {
+                          value: "tts-options",
+                          label: "Nano Edge seed",
+                          description: `Deterministic noise seed · ${currentPlayback.seed ?? 0}`,
+                        },
+                      ]
+                    : engine === "audio8"
+                      ? [
+                          {
+                            value: "tts-options",
+                            label: "Audio8 decoding & cloning",
+                            description:
+                              currentPlayback.doSample === false
+                                ? `Greedy${currentPlayback.seed !== undefined ? ` · seed ${currentPlayback.seed}` : ""}`
+                                : `Sampling · temp ${currentPlayback.temperature ?? audio8Defaults.temperature} · top-p ${currentPlayback.topP ?? audio8Defaults.topP} · top-k ${currentPlayback.topK ?? audio8Defaults.topK}${currentPlayback.seed !== undefined ? ` · seed ${currentPlayback.seed}` : ""}`,
+                          },
+                        ]
+                      : [];
+            const choice = await relay.ui.select(
+              "Text-to-speech settings",
+              [
+                {
+                  value: "replies",
+                  label: `Spoken replies · ${repliesOn ? "On" : "Off"}`,
+                  description: "Read assistant replies aloud",
+                },
+                {
+                  value: "synthesis",
+                  label: "Model",
+                  description: ttsLabel(currentPlayback),
+                },
+                {
+                  value: "speaker",
+                  label: "Voice / speaker",
+                  description: speakerSummary(currentPlayback, saved),
+                },
+                {
+                  value: "speed",
+                  label: "Speaking speed",
+                  description: `${currentPlayback.speed ?? 1}×`,
+                },
+                ...engineOptions,
+                ...(supportsDesigns
+                  ? [
+                      {
+                        value: "custom-voices",
+                        label: "Custom voices",
+                        description: designs.length ? `${designs.length} saved` : "Design a custom voice",
+                      },
+                    ]
+                  : []),
+                {
+                  value: "tone",
+                  label: "Reply wording",
+                  description: configuredTone().label,
+                },
+                { value: "test", label: "Test current voice" },
+                { value: "back", label: "Back to voice settings" },
+              ],
+              dialog,
+            );
+            if (disposed || !choice || choice === "back") return;
+            if (choice === "replies") {
+              await toggleSetting("replies", "Spoken replies", repliesOn, "Back to text-to-speech");
+            } else if (choice === "synthesis") await setSynthesis();
+            else if (choice === "speaker") await setSpeaker("", true, ctx.cwd);
+            else if (choice === "speed") await setSpeed(undefined, true);
+            else if (choice === "language") await setLanguage();
+            else if (choice === "delivery") await setDelivery("", true);
+            else if (choice === "tts-options") await configureTtsOptions(true, ctx.cwd);
+            else if (choice === "custom-voices") await customVoicesMenu();
+            else if (choice === "tone") await setTone(undefined, true);
+            else if (choice === "test") await testPlayback(ctx.threadId);
+          }
+        };
+        const audioMenu = async () => {
+          while (!disposed) {
+            const noiseOn = storage.get("reduceNoise") === true;
+            const bargeInOn = storage.get("capture.bargeIn") !== false;
+            const choice = await relay.ui.select(
+              "Audio & microphone settings",
+              [
+                {
+                  value: "mic",
+                  label: "Microphone",
+                  description: terminalText(microphone() ?? "System default"),
+                },
+                {
+                  value: "output",
+                  label: "Audio output (speaker)",
+                  description: terminalText(outputDevice() ?? "System default"),
+                },
+                {
+                  value: "sensitivity",
+                  label: "Speech detection sensitivity",
+                  description: `${voiceLevelDb(speechThreshold())} dBFS`,
+                },
+                {
+                  value: "noise",
+                  label: `Background noise reduction · ${noiseOn ? "On" : "Off"}`,
+                  description: "Reduce steady fan or AC noise",
+                },
+                {
+                  value: "barge-in",
+                  label: `Barge-in · ${bargeInOn ? "On" : "Off"}`,
+                  description: "Interrupt spoken replies when you speak",
+                },
+                ...(session
+                  ? [
+                      {
+                        value: "mute",
+                        label: `Microphone mute · ${session.muted ? "Muted" : "Listening"}`,
+                      },
+                    ]
+                  : []),
+                { value: "back", label: "Back to voice settings" },
+              ],
+              dialog,
+            );
+            if (disposed || !choice || choice === "back") return;
+            if (choice === "mic") await setMicrophone("");
+            else if (choice === "output") await setOutputDevice("");
+            else if (choice === "sensitivity") await setSensitivity(undefined, true);
+            else if (choice === "noise") {
+              await toggleSetting(
+                "noise",
+                "Background noise reduction",
+                noiseOn,
+                "Back to audio & microphone",
+                noiseHelp,
+              );
+            } else if (choice === "barge-in") {
+              await toggleSetting(
+                "barge-in",
+                "Barge-in",
+                bargeInOn,
+                "Back to audio & microphone",
+                "Speak to interrupt replies",
+              );
+            } else if (choice === "mute" && session) {
+              await toggleSetting("mute", "Microphone mute", session.muted, "Back to audio & microphone");
+            }
+          }
+        };
         while (!disposed) {
+          const models = await installedModels();
+          const engine = configuredEngine();
+          const designId = selectedDesignId(engine);
+          const saved = designId ? (await designedSpeakers()).find(({ id }) => id === designId) : undefined;
+          if (disposed) return;
+          const stt = session?.recognitionModel ?? preferredModel(models);
+          const currentPlayback = playback(saved);
           const selected = await relay.ui.select(
             "Voice settings",
             [
               {
-                value: "models",
-                label: "Speech-to-text models",
-                description: "Select, download, add, or remove a model",
+                value: "stt",
+                label: "Speech-to-text",
+                description: stt ? modelLabel(stt) : "Model, transcript processing, auto-submit",
               },
-              { value: "transcript", label: "Transcript processing" },
-              { value: "synthesis", label: "Text-to-speech model" },
-              { value: "speaker", label: "Speaker" },
-              { value: "speed", label: "Speaking speed" },
-              { value: "language", label: "Spoken language" },
-              { value: "tone", label: "Reply wording" },
-              { value: "delivery", label: "Vocal delivery" },
-              { value: "mic", label: "Microphone" },
-              { value: "sensitivity", label: "Speech detection sensitivity" },
-              { value: "noise", label: "Background noise reduction" },
-              { value: "barge-in", label: "Barge-in" },
-              { value: "design", label: "Design a custom voice" },
-              { value: "edit-speaker", label: "Edit a custom voice" },
-              { value: "forget-speaker", label: "Remove a custom voice" },
-              { value: "replies", label: "Spoken replies" },
               {
-                value: "auto-submit",
-                label: `Auto-submit transcripts · ${autoSubmit() ? "On" : "Off"}`,
-                description: "Turn off to review and edit speech in the prompt before sending",
+                value: "tts",
+                label: "Text-to-speech",
+                description: `${ttsLabel(currentPlayback)} · ${speakerSummary(currentPlayback, saved)}`,
               },
-              ...(session ? [{ value: "mute", label: "Microphone mute" }] : []),
-              { value: "test", label: "Test the current voice" },
+              {
+                value: "audio",
+                label: "Audio & microphone",
+                description: `Mic: ${terminalText(microphone() ?? "System default")} · Output: ${terminalText(outputDevice() ?? "System default")}`,
+              },
+              { value: "test", label: "Test current voice" },
               { value: "status", label: "Show voice status" },
               { value: "done", label: "Done" },
             ],
-            { signal: lifetime.signal },
+            dialog,
           );
           if (disposed || !selected || selected === "done") return;
-          if (selected === "auto-submit") {
-            const enabled = autoSubmit();
-            const value = await relay.ui.select(
-              "Auto-submit transcripts",
-              [
-                { value: "on", label: `On · Send after a pause${enabled ? " (selected)" : ""}` },
-                { value: "off", label: `Off · Add to draft${enabled ? "" : " (selected)"}` },
-                { value: "back", label: "Back to voice settings" },
-              ],
-              { signal: lifetime.signal },
-            );
-            if (!disposed && (value === "on" || value === "off")) await voiceCommand.run(`auto-submit ${value}`, ctx);
-          } else if (["noise", "barge-in", "replies", "mute"].includes(selected)) {
-            const enabled =
-              selected === "noise"
-                ? storage.get("reduceNoise") === true
-                : selected === "replies"
-                  ? storage.get("spokenReplies") !== false
-                  : selected === "mute"
-                    ? session?.muted === true
-                    : storage.get("capture.bargeIn") !== false;
-            const value = await relay.ui.select(
-              selected === "noise"
-                ? "Background noise reduction"
-                : selected === "replies"
-                  ? "Spoken replies"
-                  : selected === "mute"
-                    ? "Microphone mute"
-                    : "Barge-in",
-              [
-                {
-                  value: "on",
-                  label: `On${enabled ? " (selected)" : ""}`,
-                  description:
-                    selected === "noise"
-                      ? noiseHelp
-                      : selected === "barge-in"
-                        ? "Speak to interrupt replies"
-                        : undefined,
-                },
-                { value: "off", label: `Off${enabled ? "" : " (selected)"}` },
-                { value: "back", label: "Back to voice settings" },
-              ],
-              { signal: lifetime.signal },
-            );
-            if (!disposed && (value === "on" || value === "off")) await voiceCommand.run(`${selected} ${value}`, ctx);
-          } else if (selected === "models") await changeModels(() => manageModels(ctx.cwd, ctx.threadId, true));
-          else if (selected === "transcript") await configureTranscript(true);
-          else if (selected === "speaker") await setSpeaker("", true);
-          else if (selected === "delivery") await setDelivery("", true);
-          else if (selected === "speed") await setSpeed(undefined, true);
-          else if (selected === "sensitivity") await setSensitivity(undefined, true);
-          else if (selected === "tone") await setTone(undefined, true);
-          else if (selected === "design" || selected === "edit-speaker")
-            await createDesign(selected === "design" ? "create" : "edit", true);
-          else if (selected !== "settings") await voiceCommand.run(selected, ctx);
+          if (selected === "stt") await speechToTextMenu();
+          else if (selected === "tts") await textToSpeechMenu();
+          else if (selected === "audio") await audioMenu();
+          else if (selected === "test") await testPlayback(ctx.threadId);
+          else if (selected === "status") await voiceCommand.run("status", ctx);
         }
       } else if (action === "off" || (!action && session)) {
         stop(true);

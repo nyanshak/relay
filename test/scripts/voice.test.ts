@@ -17,25 +17,58 @@ import {
   voiceReplyReminder,
 } from "../../src/core/voice-reply";
 import {
+  buildMlxSttOptions,
+  buildSherpaSttArgs,
   createVoiceCapture,
   defaultVoiceThreshold,
   type VoiceCaptureTarget,
   parseVoiceInputDevices,
+  parseVoiceOutputDevices,
   UtteranceDetector,
   voiceLevelDb,
   voiceSentenceBoundary,
   voiceThresholdFromDb,
   VoiceTurns,
 } from "../../src/platform/local-voice";
+import {
+  parseAttContextSize,
+  parseHotwordsList,
+  parseLanguageCode,
+  parseSttDelayMs,
+  parseWhisperFrameThreshold,
+} from "../../src/platform/voice-stt-options";
 
 import {
   parseQwenSpeed,
   playQwen,
   qwenModel,
   qwenRequest,
+  speechProgressLabel,
   startQwenPlayback,
+  ttsModel,
+  ttsRequest,
   type QwenSpeechProgress,
 } from "../../src/platform/voice-qwen";
+import {
+  audio8Repo,
+  kokoroRepo,
+  kokoroVoices,
+  nanoEdgeRepo,
+  nanoEdgeVoices,
+  parseAudio8Temperature,
+  parseAudio8TopK,
+  parseAudio8TopP,
+  parseNanoEdgeSeed,
+  parseQwenRepetitionPenalty,
+  parseQwenStreamingInterval,
+  parseTinyVocaPauseMs,
+  parseTinyVocaPitchRange,
+  parseTinyVocaPitchShift,
+  tinyVocaRepo,
+  tinyVocaVoices,
+  ttsEngineLabel,
+  ttsUsesNativeSpeed,
+} from "../../src/platform/voice-tts-models";
 
 test("attaches tone as guidance without modifying the spoken transcript", () => {
   const prompt = withPromptInputSystemReminders("What changed?", [voiceReplyReminder(replyTones[2])]);
@@ -1036,4 +1069,338 @@ test("reports a playback failure once and does not retry it for queued sentences
   await turns.drain();
   expect(spoken).toEqual(["First sentence."]);
   expect(errors).toEqual([failure]);
+});
+
+test("builds per-model TTS payloads, progress labels, speed routing, and parameter bounds", () => {
+  expect(tinyVocaVoices).toHaveLength(8);
+  expect(kokoroVoices).toHaveLength(54);
+  expect(nanoEdgeVoices).toHaveLength(28);
+
+  expect(ttsModel({ engine: "tiny-voca", size: "0.6b" })).toBe(tinyVocaRepo);
+  expect(ttsModel({ engine: "kokoro", size: "0.6b" })).toBe(kokoroRepo);
+  expect(ttsModel({ engine: "nano-edge", size: "0.6b" })).toBe(nanoEdgeRepo);
+  expect(ttsModel({ engine: "audio8", size: "0.6b" })).toBe(audio8Repo);
+
+  expect(
+    ttsRequest("Hello", {
+      engine: "tiny-voca",
+      size: "0.6b",
+      speaker: "nm2",
+      speed: 1.2,
+      pitchShift: 1.5,
+      pitchRange: 1.3,
+      pauseMs: 200,
+    }),
+  ).toEqual({
+    text: "Hello",
+    voice_index: 3,
+    speed: 1.2,
+    pitch_shift: 1.5,
+    pitch_range: 1.3,
+    pause_ms: 200,
+  });
+  expect(ttsRequest("Bonjour", { engine: "kokoro", size: "0.6b", speaker: "ff_siwis", speed: 1.1 })).toEqual({
+    text: "Bonjour",
+    voice: "ff_siwis",
+    lang_code: "f",
+    speed: 1.1,
+  });
+  expect(ttsRequest("Hello", { engine: "nano-edge", size: "0.6b", speaker: "bm_george", speed: 0.9, seed: 7 })).toEqual(
+    {
+      text: "Hello",
+      voice: "bm_george",
+      speed: 0.9,
+      seed: 7,
+      noise_scale: 1,
+      creak_scale: 1,
+    },
+  );
+  expect(
+    ttsRequest("Clone me", {
+      engine: "audio8",
+      size: "0.6b",
+      reference: "/ref.wav",
+      referenceText: "Ref text",
+      seed: 42,
+      temperature: 0.8,
+      topP: 0.85,
+      topK: 40,
+    }),
+  ).toEqual({
+    text: "Clone me",
+    do_sample: true,
+    seed: 42,
+    temperature: 0.8,
+    top_p: 0.85,
+    top_k: 40,
+    max_tokens: 1024,
+    ref_audio: "/ref.wav",
+    ref_text: "Ref text",
+  });
+  expect(
+    ttsRequest("Greedy clone", {
+      engine: "audio8",
+      size: "0.6b",
+      doSample: false,
+      seed: 7,
+      reference: "/local.mp3",
+      temperature: 0.8,
+    }),
+  ).toEqual({
+    text: "Greedy clone",
+    do_sample: false,
+    seed: 7,
+    max_tokens: 1024,
+    ref_audio: "/local.mp3",
+  });
+  expect(
+    qwenRequest("Tuned", {
+      size: "0.6b",
+      temperature: 0.75,
+      topP: 0.92,
+      topK: 35,
+      repetitionPenalty: 1.15,
+      stream: true,
+      streamingInterval: 1.5,
+    }),
+  ).toMatchObject({
+    text: "Tuned",
+    temperature: 0.75,
+    top_p: 0.92,
+    top_k: 35,
+    repetition_penalty: 1.15,
+    stream: true,
+    streaming_interval: 1.5,
+  });
+  expect(qwenRequest("Unstreamed", { size: "0.6b", stream: false, streamingInterval: 2 })).not.toHaveProperty(
+    "streaming_interval",
+  );
+
+  expect(ttsUsesNativeSpeed("tiny-voca")).toBe(true);
+  expect(ttsUsesNativeSpeed("kokoro")).toBe(true);
+  expect(ttsUsesNativeSpeed("nano-edge")).toBe(true);
+  expect(ttsUsesNativeSpeed("qwen")).toBe(false);
+  expect(ttsUsesNativeSpeed("audio8")).toBe(false);
+
+  expect(speechProgressLabel({ phase: "loading", model: tinyVocaRepo })).toBe("Loading Tiny Voca English");
+  expect(speechProgressLabel({ phase: "loading", model: kokoroRepo })).toBe("Loading Kokoro 82M");
+  expect(speechProgressLabel({ phase: "loading", model: nanoEdgeRepo })).toBe("Loading Nano Edge TTS");
+  expect(speechProgressLabel({ phase: "loading", model: audio8Repo })).toBe("Loading Audio8 Realistic Air");
+  expect(ttsEngineLabel("audio8", "0.6b", true)).toBe("Audio8 Realistic Air (Cloned)");
+
+  expect(parseTinyVocaPitchShift("-6")).toBe(-6);
+  expect(parseTinyVocaPitchShift("1.5")).toBe(1.5);
+  expect(parseTinyVocaPitchShift("7")).toBeUndefined();
+  expect(parseTinyVocaPitchRange("0.5")).toBe(0.5);
+  expect(parseTinyVocaPitchRange("2.5")).toBeUndefined();
+  expect(parseNanoEdgeSeed("42")).toBe(42);
+  expect(parseNanoEdgeSeed("-1")).toBeUndefined();
+  expect(parseAudio8Temperature("0.7")).toBe(0.7);
+  expect(parseAudio8Temperature("0.01")).toBeUndefined();
+  expect(parseAudio8TopP("0.9")).toBe(0.9);
+  expect(parseAudio8TopP("1.2")).toBeUndefined();
+  expect(parseAudio8TopK("50")).toBe(50);
+  expect(parseAudio8TopK("250")).toBeUndefined();
+  expect(parseTinyVocaPauseMs("150ms")).toBe(150);
+  expect(parseTinyVocaPauseMs("0")).toBe(0);
+  expect(parseTinyVocaPauseMs("1500")).toBeUndefined();
+  expect(parseQwenRepetitionPenalty("1.15")).toBe(1.15);
+  expect(parseQwenRepetitionPenalty("0.9")).toBeUndefined();
+  expect(parseQwenStreamingInterval("1.5s")).toBe(1.5);
+  expect(parseQwenStreamingInterval("0.1")).toBeUndefined();
+});
+
+test("parses macOS audio output devices from system_profiler JSON", () => {
+  const sample = JSON.stringify({
+    SPAudioDataType: [
+      {
+        _items: [
+          { _name: "USB Mic Only", coreaudio_device_input: 1 },
+          { _name: "KM-HIFI_384khz", coreaudio_device_output: 2 },
+          {
+            _name: "MacBook Pro Speakers",
+            coreaudio_device_output: 2,
+            coreaudio_default_audio_output_device: "spaudio_yes",
+          },
+          { _name: "MacBook Pro Speakers", coreaudio_device_output: 2 },
+        ],
+      },
+    ],
+  });
+  expect(parseVoiceOutputDevices(sample)).toEqual([
+    { name: "KM-HIFI_384khz", isDefault: false },
+    { name: "MacBook Pro Speakers", isDefault: true },
+  ]);
+  expect(parseVoiceOutputDevices("not json")).toEqual([]);
+});
+
+test("UtteranceDetector and VoiceTurns apply threshold, pause, and barge-in updates immediately", () => {
+  const onsets: number[] = [];
+  const utterances: Buffer[] = [];
+  const detector = new UtteranceDetector(
+    1000,
+    () => onsets.push(1),
+    (pcm) => utterances.push(pcm),
+    undefined,
+    undefined,
+    25,
+  );
+  const frame = (amp: number) => {
+    const buf = Buffer.alloc(640);
+    for (let i = 0; i < buf.length; i += 2) buf.writeInt16LE(amp, i);
+    return buf;
+  };
+  // Below initial threshold (1000): no onset
+  for (let i = 0; i < 10; i++) detector.push(frame(600));
+  expect(onsets).toHaveLength(0);
+
+  // Lower threshold and shorten pause live
+  detector.setThreshold(500);
+  detector.setPauseMs(200);
+  for (let i = 0; i < 8; i++) detector.push(frame(600));
+  expect(onsets).toHaveLength(1);
+  // 200ms = 10 frames of 20ms silence should now flush immediately
+  for (let i = 0; i < 10; i++) detector.push(frame(0));
+  expect(utterances).toHaveLength(1);
+
+  // VoiceTurns.setBargeIn toggles interruption live
+  let cancelled = 0;
+  const turns = new VoiceTurns(
+    {
+      transcribe: async () => "hi",
+      prompt: async () => "",
+      cancel: async () => {
+        cancelled++;
+      },
+      hasTypedTurn: () => true,
+      silence: () => false,
+      speak: async () => true,
+      log: () => {},
+    },
+    false,
+  );
+  expect(turns.onset()).toBe(false);
+  expect(cancelled).toBe(0);
+  turns.setBargeIn(true);
+  expect(turns.onset()).toBe(true);
+  expect(cancelled).toBe(1);
+});
+
+test("builds per-model MLX and Sherpa STT options and parses custom values", () => {
+  expect(parseSttDelayMs("320ms")).toBe(320);
+  expect(parseSttDelayMs("40")).toBeUndefined();
+  expect(parseSttDelayMs("3000")).toBeUndefined();
+  expect(parseAttContextSize("[56, 6]")).toEqual([56, 6]);
+  expect(parseAttContextSize("70 13")).toEqual([70, 13]);
+  expect(parseAttContextSize("0, 6")).toBeUndefined();
+  expect(parseWhisperFrameThreshold("30")).toBe(30);
+  expect(parseWhisperFrameThreshold("2")).toBeUndefined();
+  expect(parseHotwordsList("OpenTUI, Relay\nOpenTUI, Bitbucket")).toEqual(["OpenTUI", "Relay", "Bitbucket"]);
+  expect(parseLanguageCode("en-US")).toBe("en-US");
+  expect(parseLanguageCode("auto")).toBe("auto");
+  expect(parseLanguageCode("bad lang!")).toBeUndefined();
+
+  // Cohere defaults to clean + en, and respects overrides
+  expect(
+    buildMlxSttOptions({ backend: "mlx", directory: "/m", modelType: "cohere_asr_v2" }, {}, "plain", true),
+  ).toEqual({ transcript_mode: "clean", language: "en" });
+  expect(
+    buildMlxSttOptions(
+      { backend: "mlx", directory: "/m", modelType: "cohere_asr_v2" },
+      { cohereMode: "verbatim", cohereLanguage: "auto" },
+      "plain",
+      false,
+    ),
+  ).toEqual({ max_tokens: 512, transcript_mode: "verbatim", language: "auto" });
+
+  // Nemotron 3.5 ASR streaming delay vs explicit context size
+  expect(
+    buildMlxSttOptions(
+      { backend: "mlx", directory: "/m", modelType: "nemotron_asr" },
+      { nemotronAsrLanguage: "en-US", nemotronAsrDelayMs: 320 },
+      "plain",
+      true,
+    ),
+  ).toEqual({ language: "en-US", transcription_delay_ms: 320 });
+  expect(
+    buildMlxSttOptions(
+      { backend: "mlx", directory: "/m", modelType: "nemotron_asr" },
+      { nemotronAsrLanguage: "de-DE", nemotronAsrContextSize: [70, 6], nemotronAsrDelayMs: 320 },
+      "plain",
+      true,
+    ),
+  ).toEqual({ language: "de-DE", att_context_size: [70, 6] });
+
+  // Voxtral Realtime transcription delay
+  expect(
+    buildMlxSttOptions(
+      { backend: "mlx", directory: "/m", modelType: "voxtral_realtime" },
+      { voxtralDelayMs: 960 },
+      "plain",
+      true,
+    ),
+  ).toEqual({ transcription_delay_ms: 960 });
+
+  // MLX Whisper: always transcribe, sensitivity, prompt, hotwords, language
+  expect(
+    buildMlxSttOptions(
+      { backend: "mlx", directory: "/m", modelType: "whisper", generateOptions: { temperature: 0 } },
+      { whisperLanguage: "en", whisperFrameThreshold: 35, whisperPrompt: "Relay", whisperHotwords: ["OpenTUI"] },
+      "plain",
+      true,
+    ),
+  ).toEqual({
+    temperature: 0,
+    task: "transcribe",
+    language: "en",
+    frame_threshold: 35,
+    initial_prompt: "Relay",
+    hotwords: ["OpenTUI"],
+  });
+
+  // Nemotron 3.5 Transcribe: task, language, system_prompt, hotwords, speculative
+  expect(
+    buildMlxSttOptions(
+      { backend: "mlx", directory: "/m", modelType: "nemotron_transcribe" },
+      {
+        nemotronTranscribeLanguage: "en",
+        nemotronTranscribePrompt: "Coding terms",
+        nemotronTranscribeHotwords: ["OpenTUI"],
+        nemotronTranscribeSpeculative: true,
+      },
+      "saa",
+      false,
+    ),
+  ).toEqual({
+    max_tokens: 512,
+    task: "saa",
+    language: "en",
+    system_prompt: "Coding terms",
+    hotwords: ["OpenTUI"],
+    speculative: true,
+  });
+
+  // Sherpa Whisper: always transcribe + optional language
+  expect(
+    buildSherpaSttArgs(["--whisper-encoder=e.onnx", "--whisper-task=transcribe"], { whisperLanguage: "fr" }),
+  ).toEqual(["--whisper-encoder=e.onnx", "--whisper-task=transcribe", "--whisper-language=fr"]);
+  expect(
+    buildSherpaSttArgs(["--whisper-encoder=e.onnx", "--whisper-task=transcribe"], { whisperLanguage: "auto" }),
+  ).toEqual(["--whisper-encoder=e.onnx", "--whisper-task=transcribe"]);
+
+  // Sherpa Parakeet: decoding method + hotwords automatically forces modified_beam_search
+  expect(buildSherpaSttArgs(["--transducer-encoder=e.onnx"], { parakeetDecoding: "greedy_search" })).toEqual([
+    "--transducer-encoder=e.onnx",
+  ]);
+  expect(buildSherpaSttArgs(["--transducer-encoder=e.onnx"], { parakeetDecoding: "modified_beam_search" })).toEqual([
+    "--transducer-encoder=e.onnx",
+    "--decoding-method=modified_beam_search",
+  ]);
+  expect(
+    buildSherpaSttArgs(["--transducer-encoder=e.onnx"], { parakeetHotwords: ["OpenTUI"] }, "/tmp/hotwords.txt"),
+  ).toEqual([
+    "--transducer-encoder=e.onnx",
+    "--decoding-method=modified_beam_search",
+    "--hotwords-file=/tmp/hotwords.txt",
+  ]);
 });

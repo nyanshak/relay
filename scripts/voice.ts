@@ -19,7 +19,14 @@ import {
 } from "../src/core/voice-reply";
 import { runLocalVoice, terminalText } from "../src/platform/local-voice";
 import { listVoiceModels } from "../src/platform/voice-models";
-import { parseQwenSpeed, qwenSizes, qwenSpeakers } from "../src/platform/voice-qwen";
+import { parseQwenSpeed, qwenSpeakers, type QwenSize } from "../src/platform/voice-qwen";
+import {
+  kokoroVoices,
+  nanoEdgeVoices,
+  tinyVocaVoices,
+  ttsSynthesisChoices,
+  type TtsEngine,
+} from "../src/platform/voice-tts-models";
 
 async function main() {
   const { values } = parseArgs({
@@ -43,7 +50,7 @@ async function main() {
   });
   if (values.help) {
     console.log(
-      "Usage: bash scripts/pinned-bun.sh run scripts/voice.ts [--list-models | --model-dir DIR]\n  [--agent NAME | --acp-command CMD] [--mic DEVICE | --input AUDIO_FILE] [--threshold RMS] [--reduce-noise] [--sherpa PATH]\n  [--synthesis 0.6b|1.7b] [--speaker ID] [--speed MULTIPLIER] [--tone natural|warm|direct|formal | --custom-tone TEXT]",
+      "Usage: bash scripts/pinned-bun.sh run scripts/voice.ts [--list-models | --model-dir DIR]\n  [--agent NAME | --acp-command CMD] [--mic DEVICE | --input AUDIO_FILE] [--threshold RMS] [--reduce-noise] [--sherpa PATH]\n  [--synthesis 0.6b|1.7b|tiny-voca|kokoro|nano-edge|audio8] [--speaker ID] [--speed MULTIPLIER] [--tone natural|warm|direct|formal | --custom-tone TEXT]",
     );
     return;
   }
@@ -70,11 +77,29 @@ async function main() {
 
   const rate = values.speed === undefined ? undefined : parseQwenSpeed(values.speed);
   if (values.speed !== undefined && rate === undefined) throw new Error("--speed must be a multiplier from 0.5 to 2.");
-  const size = qwenSizes.find((item) => item === values.synthesis.toLowerCase());
-  if (!size) throw new Error("--synthesis must be 0.6b or 1.7b.");
+  const synthesisChoice = ttsSynthesisChoices.find((item) => item === values.synthesis.toLowerCase());
+  if (!synthesisChoice) throw new Error(`--synthesis must be one of: ${ttsSynthesisChoices.join(", ")}.`);
+  const engine: TtsEngine = synthesisChoice === "0.6b" || synthesisChoice === "1.7b" ? "qwen" : synthesisChoice;
+  const size: QwenSize = synthesisChoice === "1.7b" ? "1.7b" : "0.6b";
   const speaker = values.speaker?.toLowerCase();
-  if (speaker && !qwenSpeakers.some(({ id }) => id === speaker)) {
-    throw new Error(`--speaker must be one of: ${qwenSpeakers.map(({ id }) => id).join(", ")}.`);
+  if (speaker) {
+    const valid =
+      engine === "tiny-voca"
+        ? tinyVocaVoices.map(({ id }) => id)
+        : engine === "kokoro"
+          ? kokoroVoices.map(({ id }) => id)
+          : engine === "nano-edge"
+            ? nanoEdgeVoices.map(({ id }) => id)
+            : engine === "qwen"
+              ? qwenSpeakers.map(({ id }) => id)
+              : [];
+    if (!valid.includes(speaker)) {
+      throw new Error(
+        valid.length
+          ? `--speaker for ${synthesisChoice} must be one of: ${valid.join(", ")}.`
+          : `--speaker is not supported with --synthesis ${synthesisChoice}.`,
+      );
+    }
   }
   const model = values["model-dir"] ? resolve(values["model-dir"]) : (await listVoiceModels())[0];
   if (!model) throw new Error("No Relay voice model; download one in the TUI or pass --model-dir.");
@@ -123,7 +148,7 @@ async function main() {
         input: values.input,
         threshold,
         reduceNoise: values["reduce-noise"],
-        playback: { size, speaker, speed: rate },
+        playback: { engine, size, speaker, speed: rate },
       },
       {
         started: () =>
