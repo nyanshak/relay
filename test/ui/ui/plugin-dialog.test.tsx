@@ -140,4 +140,72 @@ describe("PluginDialogModal", () => {
       app.renderer.destroy();
     }
   });
+
+  test("uses available width in select dialogs without prematurely truncating labels or descriptions", async () => {
+    const colors = getColors();
+    const [dialog, setDialog] = createSignal<PluginDialogState | null>({
+      id: 4,
+      kind: "select",
+      plugin,
+      title: "Whisper streaming sensitivity (AlignAtt frame threshold)",
+      selectedIndex: 2,
+      items: [
+        { value: "15", label: "15 · Fast (earlier partials)" },
+        { value: "25", label: "25 · Balanced (default) (selected)" },
+        { value: "40", label: "40 · Accurate (more stable emissions)" },
+        { value: "custom", label: "Custom · 5–100 frames" },
+      ],
+    });
+    let app: Awaited<ReturnType<typeof testRender>> | undefined;
+
+    try {
+      app = await testRender(
+        () => (
+          <box width="100%" height="100%" backgroundColor={colors.bg}>
+            <PluginDialogModal dialog={dialog} onCancel={() => {}} />
+          </box>
+        ),
+        { width: 100, height: 20, targetFps: 30 },
+      );
+
+      await app.renderOnce();
+      const frame = app.captureCharFrame();
+      expect(frame).toContain("40 · Accurate (more stable emissions)");
+      expect(frame).toContain("25 · Balanced (default) (selected)");
+      expect(frame).not.toContain("more stable em...");
+
+      // Mixed labels and descriptions share space so neither is needlessly cut off.
+      setDialog({
+        id: 5,
+        kind: "select",
+        plugin,
+        title: "Qwen3-TTS options",
+        selectedIndex: 0,
+        items: [
+          {
+            value: "temperature",
+            label: "Temperature · 0.9",
+            description: "Controls vocal randomness and expressiveness (0.05–2.0)",
+          },
+          {
+            value: "very-long-label",
+            label: "Inter-sentence pause duration · 120 ms (default)",
+            description: "Silence between sentences",
+          },
+          {
+            value: "back",
+            label: "Back to text-to-speech settings menu",
+          },
+        ],
+      });
+      await app.renderOnce();
+      const mixedFrame = app.captureCharFrame();
+      expect(mixedFrame).toContain("Controls vocal randomness and expressiveness (0.05–2.0)");
+      expect(mixedFrame).toContain("Inter-sentence pause duration · 120 ms (default)");
+      expect(mixedFrame).toContain("Silence between sentences");
+      expect(mixedFrame).toContain("Back to text-to-speech settings menu");
+    } finally {
+      app?.renderer.destroy();
+    }
+  });
 });

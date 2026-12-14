@@ -1,7 +1,7 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { createTextAttributes } from "@opentui/core";
 import { useSharedTerminalDimensions } from "../context/terminal-dimensions";
-import type { PluginDialogState } from "../app/plugin-dialogs";
+import type { PluginDialogNormalizedSelectItem, PluginDialogState } from "../app/plugin-dialogs";
 import { getColors } from "../context/theme";
 import {
   clampDimension,
@@ -24,6 +24,7 @@ export interface PluginDialogModalProps {
 
 const CURSOR = "▌";
 const SELECT_VISIBLE_ROWS = 8;
+const SELECT_COLUMN_GAP = 2;
 const COLORED_CONFIRM_DETAIL_LABELS = new Set(["Job:", "Script:", "Cache:"]);
 
 export function PluginDialogModal(props: PluginDialogModalProps) {
@@ -40,7 +41,7 @@ export function PluginDialogModal(props: PluginDialogModalProps) {
 
   const modalWidth = () =>
     clampDimension(
-      Math.floor(dims().width * 0.78),
+      Math.floor(dims().width * (props.dialog()?.kind === "select" ? 0.9 : 0.78)),
       Math.min(UI_MODAL_MIN_WIDTH, Math.max(1, dims().width - 2)),
       Math.min(UI_MODAL_MAX_WIDTH, Math.max(1, dims().width - UI_MODAL_HORIZONTAL_MARGIN)),
     );
@@ -177,6 +178,55 @@ function confirmDetailLine(line: string): { readonly label: string; readonly val
   return { label: `${match[1]} `, value: match[2] };
 }
 
+function selectColumnLayout(
+  items: readonly PluginDialogNormalizedSelectItem[],
+  width: number,
+): { readonly available: number; readonly columnLabelWidth: number } {
+  const available = Math.max(1, width - 2);
+  let maxLabel = 0;
+  let maxDescription = 0;
+  for (const item of items) {
+    maxLabel = Math.max(maxLabel, item.label.length);
+    if (item.description) maxDescription = Math.max(maxDescription, item.description.length);
+  }
+  if (maxDescription === 0 || available <= SELECT_COLUMN_GAP + 1) {
+    return { available, columnLabelWidth: available };
+  }
+  const contentBudget = available - SELECT_COLUMN_GAP;
+  if (maxLabel + maxDescription <= contentBudget) return { available, columnLabelWidth: maxLabel };
+  const minLabel = Math.min(12, contentBudget);
+  const preferredLabelShare = Math.min(maxLabel, Math.max(minLabel, Math.floor(contentBudget * 0.45)));
+  const columnLabelWidth = Math.min(
+    contentBudget,
+    Math.min(maxLabel, Math.max(preferredLabelShare, contentBudget - maxDescription)),
+  );
+  return { available, columnLabelWidth };
+}
+
+function formatSelectRow(
+  item: PluginDialogNormalizedSelectItem,
+  available: number,
+  columnLabelWidth: number,
+): { readonly label: string; readonly description: string } {
+  const description = item.description ?? "";
+  if (!description || available <= SELECT_COLUMN_GAP + 1) {
+    return { label: truncateTextEnd(item.label, available), description: "" };
+  }
+  const contentBudget = available - SELECT_COLUMN_GAP;
+  const rowLabelWidth =
+    item.label.length + description.length <= contentBudget
+      ? Math.max(item.label.length, Math.min(columnLabelWidth, contentBudget - description.length))
+      : Math.min(item.label.length, columnLabelWidth);
+  const rowDescWidth = Math.max(0, contentBudget - rowLabelWidth);
+  if (rowDescWidth === 0) {
+    return { label: truncateTextEnd(item.label, available), description: "" };
+  }
+  return {
+    label: `${truncateTextEnd(item.label, rowLabelWidth).padEnd(rowLabelWidth)}${" ".repeat(SELECT_COLUMN_GAP)}`,
+    description: truncateTextEnd(description, rowDescWidth),
+  };
+}
+
 function SelectDialogBody(props: {
   readonly dialog: Extract<PluginDialogState, { readonly kind: "select" }>;
   readonly width: number;
@@ -188,8 +238,7 @@ function SelectDialogBody(props: {
   const startIndex = () => centeredWindowStart(props.dialog.selectedIndex, props.dialog.items.length, rowCount());
   const visibleItems = () => props.dialog.items.slice(startIndex(), startIndex() + rowCount());
   const rangeLabel = () => listRangeLabel(startIndex(), rowCount(), props.dialog.items.length);
-  const labelWidth = () => Math.min(32, Math.max(12, Math.floor(props.width * 0.42)));
-  const descriptionWidth = () => Math.max(0, props.width - labelWidth() - 4);
+  const columnLayout = () => selectColumnLayout(props.dialog.items, props.width);
   return (
     <box flexDirection="column" width="100%" flexGrow={1}>
       <Show
@@ -206,6 +255,10 @@ function SelectDialogBody(props: {
           {(item, rawIndex) => {
             const index = () => startIndex() + rawIndex();
             const selected = () => index() === props.dialog.selectedIndex;
+            const row = () => {
+              const { available, columnLabelWidth } = columnLayout();
+              return formatSelectRow(item, available, columnLabelWidth);
+            };
             return (
               <box height={1} width="100%" flexDirection="row">
                 <text
@@ -213,11 +266,13 @@ function SelectDialogBody(props: {
                   attributes={selected() ? bold : undefined}
                   wrapMode="none"
                 >
-                  {`${selected() ? "›" : " "} ${truncateTextEnd(item.label, labelWidth()).padEnd(labelWidth())}`}
+                  {`${selected() ? "›" : " "} ${row().label}`}
                 </text>
-                <text fg={selected() ? colors.selected : colors.textMuted} wrapMode="none">
-                  {truncateTextEnd(item.description ?? item.value, descriptionWidth())}
-                </text>
+                <Show when={row().description.length > 0}>
+                  <text fg={selected() ? colors.selected : colors.textMuted} wrapMode="none">
+                    {row().description}
+                  </text>
+                </Show>
               </box>
             );
           }}
