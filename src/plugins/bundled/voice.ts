@@ -80,23 +80,25 @@ import {
 } from "../../platform/voice-qwen";
 import {
   audio8Defaults,
+  blendWeightPresets,
   kokoroDefaults,
+  kokoroLangCodeForVoice,
   kokoroLanguageGroups,
   kokoroLanguageSamples,
   kokoroVoices,
   nanoEdgeDefaults,
   nanoEdgeVoices,
-  parseAudio8Temperature,
-  parseAudio8TopK,
-  parseAudio8TopP,
   parseBlendWeight,
   parseNanoEdgeScale,
-  parseNanoEdgeSeed,
   parseQwenRepetitionPenalty,
   parseQwenStreamingInterval,
   parseTinyVocaPauseMs,
   parseTinyVocaPitchRange,
   parseTinyVocaPitchShift,
+  parseTtsSeed,
+  parseTtsTemperature,
+  parseTtsTopK,
+  parseTtsTopP,
   qwenPlaybackDefaults,
   qwenStreamingIntervalPresets,
   tinyVocaDefaults,
@@ -116,7 +118,7 @@ import type { RelayCommand, RelayPluginFactory, RelayWidgetHandle } from "../typ
 
 const modelHelp = "Open /voice models to download or add a speech recognition model.";
 const usage =
-  "on | off | status | models | settings | speaker | synthesis | tts-options | replies | auto-submit | mute | test";
+  "on | off | status | models | settings | mic | output | stt-options | speaker | synthesis | tts-options | replies | barge-in | auto-submit | mute | test";
 const managedModel = (path: string) => voiceModelCatalog.find(({ id }) => join(voiceModelRoot(), id) === path);
 const modelLabel = (path: string) => managedModel(path)?.label ?? terminalText(basename(path));
 const speakerPreviewDelayMs = 400;
@@ -182,6 +184,9 @@ function readDesignSettings(source?: Partial<QwenDesignSettings>): QwenDesignSet
 }
 const choices = [
   "models",
+  "download",
+  "add",
+  "remove",
   "settings",
   "transcript",
   "noise",
@@ -230,6 +235,7 @@ interface VoiceSession {
   playbackRevision?: number;
   muted: boolean;
   spokenReplies: boolean;
+  verifiedPlaybackKey?: string;
   speechRevision: number;
 }
 
@@ -294,9 +300,13 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     return ttsEngines.find((value) => value === engine) ?? "qwen";
   }
 
+  function configuredSize(): "0.6b" | "1.7b" {
+    return storage.get("qwen.size") === "1.7b" ? "1.7b" : "0.6b";
+  }
+
   function configuredSynthesis(): TtsSynthesisChoice {
     const engine = configuredEngine();
-    if (engine === "qwen") return storage.get("qwen.size") === "1.7b" ? "1.7b" : "0.6b";
+    if (engine === "qwen") return configuredSize();
     return engine;
   }
 
@@ -382,7 +392,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           : {}),
         speed,
         ...(output ? { outputDevice: output } : {}),
-        seed: typeof seedRaw === "number" ? parseNanoEdgeSeed(String(seedRaw)) : nanoEdgeDefaults.seed,
+        seed: typeof seedRaw === "number" ? parseTtsSeed(String(seedRaw)) : nanoEdgeDefaults.seed,
         noiseScale: typeof noiseRaw === "number" ? parseNanoEdgeScale(String(noiseRaw)) : nanoEdgeDefaults.noiseScale,
         creakScale: typeof creakRaw === "number" ? parseNanoEdgeScale(String(creakRaw)) : nanoEdgeDefaults.creakScale,
       };
@@ -397,7 +407,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       const localRefText = storage.get("audio8.refText");
       const usingLocalRef =
         storage.get("audio8.speaker") === "local" && typeof localRefAudio === "string" && localRefAudio.length > 0;
-      const seed = typeof seedRaw === "number" ? parseNanoEdgeSeed(String(seedRaw)) : undefined;
+      const seed = typeof seedRaw === "number" ? parseTtsSeed(String(seedRaw)) : undefined;
       return {
         engine,
         size,
@@ -411,9 +421,9 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           : saved?.settings?.sample,
         doSample: typeof doSampleRaw === "boolean" ? doSampleRaw : audio8Defaults.doSample,
         ...(seed !== undefined ? { seed } : {}),
-        temperature: typeof tempRaw === "number" ? parseAudio8Temperature(String(tempRaw)) : audio8Defaults.temperature,
-        topP: typeof topPRaw === "number" ? parseAudio8TopP(String(topPRaw)) : audio8Defaults.topP,
-        topK: typeof topKRaw === "number" ? parseAudio8TopK(String(topKRaw)) : audio8Defaults.topK,
+        temperature: typeof tempRaw === "number" ? parseTtsTemperature(String(tempRaw)) : audio8Defaults.temperature,
+        topP: typeof topPRaw === "number" ? parseTtsTopP(String(topPRaw)) : audio8Defaults.topP,
+        topK: typeof topKRaw === "number" ? parseTtsTopK(String(topKRaw)) : audio8Defaults.topK,
       };
     }
     const selected = storage.get("qwen.speaker");
@@ -433,9 +443,9 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
       referenceText: saved?.settings?.sample,
       language: qwenLanguages.find((item) => item === configuredLanguage),
       delivery: typeof delivery === "string" ? delivery : undefined,
-      ...(typeof qTemp === "number" ? { temperature: parseAudio8Temperature(String(qTemp)) } : {}),
-      ...(typeof qTopP === "number" ? { topP: parseAudio8TopP(String(qTopP)) } : {}),
-      ...(typeof qTopK === "number" ? { topK: parseAudio8TopK(String(qTopK)) } : {}),
+      ...(typeof qTemp === "number" ? { temperature: parseTtsTemperature(String(qTemp)) } : {}),
+      ...(typeof qTopP === "number" ? { topP: parseTtsTopP(String(qTopP)) } : {}),
+      ...(typeof qTopK === "number" ? { topK: parseTtsTopK(String(qTopK)) } : {}),
       ...(typeof qRep === "number" ? { repetitionPenalty: parseQwenRepetitionPenalty(String(qRep)) } : {}),
       ...(typeof qStream === "boolean" ? { stream: qStream } : {}),
       ...(typeof qInterval === "number" ? { streamingInterval: parseQwenStreamingInterval(String(qInterval)) } : {}),
@@ -548,48 +558,126 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
   async function configureAudio8LocalReference(cwd: string): Promise<boolean> {
     const dialog = { signal: lifetime.signal };
     const existing = configuredAudio8LocalReference();
-    const rawPath = await relay.ui.input(
-      "Audio8 local reference audio file (zero-shot cloning)",
-      "/path/to/reference.wav (blank to clear)",
-      { ...dialog, defaultValue: existing?.path ?? "" },
-    );
-    if (rawPath === undefined || disposed) return false;
-    const trimmedPath = rawPath.trim();
-    if (!trimmedPath) {
-      storage.delete("audio8.refAudio");
-      storage.delete("audio8.refText");
-      if (storage.get("audio8.speaker") === "local") storage.delete("audio8.speaker");
+    let draftPath = existing?.path ?? "";
+    let resolvedPath: string | undefined;
+    while (!disposed) {
+      const rawPath = await relay.ui.input(
+        "Audio8 local reference audio file (zero-shot cloning)",
+        "/path/to/reference.wav (blank to clear)",
+        { ...dialog, defaultValue: draftPath },
+      );
+      if (rawPath === undefined || disposed) return false;
+      const trimmedPath = rawPath.trim();
+      if (!trimmedPath) {
+        storage.delete("audio8.refAudio");
+        storage.delete("audio8.refText");
+        if (storage.get("audio8.speaker") === "local") storage.delete("audio8.speaker");
+        await refreshPlayback();
+        relay.ui.toast("Cleared Audio8 local reference audio.");
+        return true;
+      }
+      draftPath = trimmedPath;
+      const candidate = trimmedPath.startsWith("~/")
+        ? join(homedir(), trimmedPath.slice(2))
+        : resolve(cwd, trimmedPath);
+      const info = await stat(candidate).catch(() => undefined);
+      if (disposed) return false;
+      if (!info?.isFile() || info.size <= 0) {
+        relay.ui.toast("Expected an existing non-empty local audio file (e.g. WAV, MP3, M4A, or FLAC).", "warning");
+        continue;
+      }
+      resolvedPath = candidate;
+      break;
+    }
+    if (!resolvedPath || disposed) return false;
+    let draftTranscript = existing?.text ?? "";
+    while (!disposed) {
+      const rawTranscript = await relay.ui.input(
+        "Reference audio transcript (optional; improves cloning accuracy)",
+        "Exact words spoken in the reference clip, or leave blank",
+        { ...dialog, defaultValue: draftTranscript },
+      );
+      if (rawTranscript === undefined || disposed) return false;
+      const transcript = rawTranscript.trim();
+      if (transcript.length > 500) {
+        draftTranscript = transcript;
+        relay.ui.toast("Use at most 500 characters for the reference audio transcript.", "warning");
+        continue;
+      }
+      storage.set("audio8.refAudio", resolvedPath);
+      if (transcript) storage.set("audio8.refText", transcript);
+      else storage.delete("audio8.refText");
+      storage.set("audio8.speaker", "local");
       await refreshPlayback();
-      relay.ui.toast("Cleared Audio8 local reference audio.");
+      relay.ui.toast(`Audio8 local reference: ${terminalText(basename(resolvedPath))}`);
       return true;
     }
-    const resolvedPath = trimmedPath.startsWith("~/")
-      ? join(homedir(), trimmedPath.slice(2))
-      : resolve(cwd, trimmedPath);
-    const info = await stat(resolvedPath).catch(() => undefined);
-    if (disposed) return false;
-    if (!info?.isFile() || info.size <= 0) {
-      relay.ui.toast("Expected an existing non-empty local audio file (e.g. WAV, MP3, M4A, or FLAC).", "warning");
-      return false;
-    }
-    const rawTranscript = await relay.ui.input(
-      "Reference audio transcript (optional; improves cloning accuracy)",
-      "Exact words spoken in the reference clip, or leave blank",
-      { ...dialog, defaultValue: existing?.text ?? "" },
+    return false;
+  }
+
+  async function pickBlendVoice(
+    title: string,
+    primaryId: string,
+    currentBlendId: string | undefined,
+    catalog: readonly KokoroVoice[],
+  ): Promise<string | undefined> {
+    const primary = catalog.find(({ id }) => id === primaryId);
+    const candidates = catalog
+      .filter(({ id }) => id !== primaryId)
+      .sort((a, b) => {
+        const aSame = primary && a.langCode === primary.langCode ? 0 : 1;
+        const bSame = primary && b.langCode === primary.langCode ? 0 : 1;
+        return aSame - bSame;
+      });
+    return relay.ui.select(
+      title,
+      [
+        {
+          value: "",
+          label: `Off (no blending)${currentBlendId ? "" : " (selected)"}`,
+          description: "Use only the primary speaker",
+        },
+        ...candidates.map((voice) => ({
+          value: voice.id,
+          label: `${voice.label}${voice.id === currentBlendId ? " (selected)" : ""}`,
+          description: `${voice.group} · ${voice.description}`,
+        })),
+      ],
+      { signal: lifetime.signal },
     );
-    if (rawTranscript === undefined || disposed) return false;
-    const transcript = rawTranscript.trim();
-    if (transcript.length > 500) {
-      relay.ui.toast("Use at most 500 characters for the reference audio transcript.", "warning");
-      return false;
+  }
+
+  async function pickBlendWeight(title: string, currentWeight: number): Promise<number | undefined> {
+    const dialog = { signal: lifetime.signal };
+    while (!disposed) {
+      const picked = await relay.ui.select(
+        title,
+        [
+          ...blendWeightPresets.map((preset) => ({
+            value: String(preset.value),
+            label: `${preset.label}${Math.abs(currentWeight - preset.value) < 1e-6 ? " (selected)" : ""}`,
+          })),
+          { value: "custom", label: "Custom · 10%–90% (or 0.1–0.9)" },
+        ],
+        dialog,
+      );
+      if (picked === undefined || disposed) return undefined;
+      const raw =
+        picked === "custom"
+          ? await relay.ui.input("Secondary voice weight (10%–90% or 0.1–0.9)", "e.g. 30% or 0.3", {
+              ...dialog,
+              defaultValue: `${Math.round(currentWeight * 100)}%`,
+            })
+          : picked;
+      if (raw === undefined || disposed) continue;
+      const parsed = parseBlendWeight(raw);
+      if (parsed === undefined) {
+        relay.ui.toast("Enter a blend weight from 10% to 90% (0.1 to 0.9).", "warning");
+        continue;
+      }
+      return parsed;
     }
-    storage.set("audio8.refAudio", resolvedPath);
-    if (transcript) storage.set("audio8.refText", transcript);
-    else storage.delete("audio8.refText");
-    storage.set("audio8.speaker", "local");
-    await refreshPlayback();
-    relay.ui.toast(`Audio8 local reference: ${terminalText(basename(resolvedPath))}`);
-    return true;
+    return undefined;
   }
 
   async function configureTtsOptions(nested = false, cwd = process.cwd()): Promise<void> {
@@ -606,10 +694,10 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         const stream = current.stream ?? qwenPlaybackDefaults.stream;
         const streamingInterval = current.streamingInterval ?? qwenPlaybackDefaults.streamingInterval;
         const choice = await relay.ui.select(
-          "Qwen3-TTS options",
+          nested ? "Qwen3-TTS sampling & streaming" : "Qwen3-TTS options",
           [
-            { value: "language", label: `Spoken language · ${current.language ?? "auto"}` },
-            ...(supportsDelivery
+            ...(!nested ? [{ value: "language", label: `Spoken language · ${current.language ?? "auto"}` }] : []),
+            ...(!nested && supportsDelivery
               ? [
                   {
                     value: "delivery",
@@ -642,7 +730,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             {
               value: "stream",
               label: `Streaming audio chunks · ${stream ? "On" : "Off"}`,
-              description: "Stream decoded audio chunks for lower latency, or wait for the full clip",
+              description: "Decode audio in chunks during generation (faster codec decode) vs full utterance",
             },
             ...(stream
               ? [
@@ -650,7 +738,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
                     value: "streamingInterval",
                     label: `Streaming chunk size · ${streamingInterval} s`,
                     description:
-                      "Seconds of audio per streamed chunk (0.2–10 s; smaller starts faster, larger sounds smoother)",
+                      "Audio seconds per decoded chunk (0.2–10 s; smaller decodes sooner, larger sounds smoother)",
                   },
                 ]
               : []),
@@ -683,7 +771,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           );
           if (input === undefined || disposed) continue;
           const trimmed = input.trim();
-          const parsed = !trimmed ? qwenPlaybackDefaults.temperature : parseAudio8Temperature(trimmed);
+          const parsed = !trimmed ? qwenPlaybackDefaults.temperature : parseTtsTemperature(trimmed);
           if (parsed === undefined) {
             relay.ui.toast("Enter a temperature from 0.05 to 2.0.", "warning");
             continue;
@@ -700,7 +788,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           );
           if (input === undefined || disposed) continue;
           const trimmed = input.trim();
-          const parsed = !trimmed ? qwenPlaybackDefaults.topP : parseAudio8TopP(trimmed);
+          const parsed = !trimmed ? qwenPlaybackDefaults.topP : parseTtsTopP(trimmed);
           if (parsed === undefined) {
             relay.ui.toast("Enter a top-p value from 0.05 to 1.0.", "warning");
             continue;
@@ -717,7 +805,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           );
           if (input === undefined || disposed) continue;
           const trimmed = input.trim();
-          const parsed = !trimmed ? qwenPlaybackDefaults.topK : parseAudio8TopK(trimmed);
+          const parsed = !trimmed ? qwenPlaybackDefaults.topK : parseTtsTopK(trimmed);
           if (parsed === undefined) {
             relay.ui.toast("Enter a whole number from 0 to 200 for top-k.", "warning");
             continue;
@@ -750,12 +838,12 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
               {
                 value: "on",
                 label: `On (default)${stream ? " (selected)" : ""}`,
-                description: "Decode and emit audio in chunks as tokens generate",
+                description: "Decode audio in streaming chunks during generation",
               },
               {
                 value: "off",
                 label: `Off${!stream ? " (selected)" : ""}`,
-                description: "Decode the full utterance at once (higher latency, single pass)",
+                description: "Decode the full utterance at once before playback",
               },
             ],
             dialog,
@@ -800,12 +888,73 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             break;
           }
         }
-        if (!nested) return;
       }
       return;
     }
     if (engine === "kokoro") {
-      relay.ui.toast("Kokoro language follows the chosen voice (/voice speaker); adjust pace with /voice speed.");
+      while (!disposed) {
+        const current = playback();
+        const primaryId = current.speaker ?? kokoroDefaults.voice;
+        const primaryLabel = kokoroVoices.find(({ id }) => id === primaryId)?.label ?? primaryId;
+        const blendId = current.blendVoice;
+        const blendVoice = blendId ? kokoroVoices.find(({ id }) => id === blendId) : undefined;
+        const blendWeight = current.blendWeight ?? kokoroDefaults.blendWeight;
+        const item = await relay.ui.select(
+          "Kokoro 82M voice blending",
+          [
+            {
+              value: "blendVoice",
+              label: `Blend voice · ${blendVoice ? `${blendVoice.label} (${blendVoice.group})` : "Off"}`,
+              description: `Mix a second Kokoro voice with ${primaryLabel} (same language recommended)`,
+            },
+            ...(blendVoice
+              ? [
+                  {
+                    value: "blendWeight",
+                    label: `Blend ratio · ${Math.round((1 - blendWeight) * 100)}% primary / ${Math.round(blendWeight * 100)}% blend`,
+                    description: "Share of the secondary voice in the blended timbre (10%–90%; default 50%)",
+                  },
+                ]
+              : []),
+            {
+              value: "reset",
+              label: "Reset voice blending",
+              description: "Turn off secondary voice blending",
+            },
+            ...(nested ? [{ value: "back", label: "Back to text-to-speech" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("kokoro.blendVoice");
+          storage.delete("kokoro.blendWeight");
+          await refreshPlayback();
+          relay.ui.toast("Kokoro voice blending turned off.");
+        } else if (item === "blendVoice") {
+          const picked = await pickBlendVoice("Kokoro blend voice", primaryId, blendId, kokoroVoices);
+          if (picked === undefined || disposed) continue;
+          if (!picked) {
+            storage.delete("kokoro.blendVoice");
+            await refreshPlayback();
+            relay.ui.toast("Kokoro voice blending turned off.");
+          } else {
+            storage.set("kokoro.blendVoice", picked);
+            await refreshPlayback();
+            const label = kokoroVoices.find(({ id }) => id === picked)?.label ?? picked;
+            relay.ui.toast(`Kokoro blend voice: ${label}`);
+          }
+        } else if (item === "blendWeight") {
+          const parsed = await pickBlendWeight("Kokoro blend ratio", blendWeight);
+          if (parsed === undefined || disposed) continue;
+          if (Math.abs(parsed - kokoroDefaults.blendWeight) < 1e-6) storage.delete("kokoro.blendWeight");
+          else storage.set("kokoro.blendWeight", parsed);
+          await refreshPlayback();
+          relay.ui.toast(
+            `Kokoro blend ratio: ${Math.round((1 - parsed) * 100)}% primary / ${Math.round(parsed * 100)}% blend`,
+          );
+        }
+      }
       return;
     }
     if (engine === "tiny-voca") {
@@ -830,7 +979,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             {
               value: "pauseMs",
               label: `Inter-sentence pause · ${pauseMs} ms`,
-              description: "Silence inserted between sentences (0–1000 ms; default 120 ms)",
+              description: "Silence between sentences/clauses within an utterance (0–1000 ms; default 120 ms)",
             },
             {
               value: "reset",
@@ -848,7 +997,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           storage.delete("tinyVoca.pauseMs");
           await refreshPlayback();
           relay.ui.toast("Tiny Voca options reset to defaults.");
-          if (!nested) return;
           continue;
         }
         if (item === "pitchShift") {
@@ -952,28 +1100,134 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             break;
           }
         }
-        if (!nested) return;
       }
       return;
     }
     if (engine === "nano-edge") {
-      const current = playback().seed ?? nanoEdgeDefaults.seed;
-      const input = await relay.ui.input(
-        "Nano Edge deterministic noise seed (0 or higher)",
-        "Blank or 0 uses the default seed",
-        { ...dialog, defaultValue: String(current) },
-      );
-      if (input === undefined || disposed) return;
-      const trimmed = input.trim();
-      const parsed = !trimmed || trimmed === "default" ? nanoEdgeDefaults.seed : parseNanoEdgeSeed(trimmed);
-      if (parsed === undefined) {
-        relay.ui.toast("Enter a whole number 0 or higher for the Nano Edge seed.", "warning");
-        return;
+      while (!disposed) {
+        const current = playback();
+        const primaryId = current.speaker ?? nanoEdgeDefaults.voice;
+        const primaryLabel = nanoEdgeVoices.find(({ id }) => id === primaryId)?.label ?? primaryId;
+        const seed = current.seed ?? nanoEdgeDefaults.seed;
+        const blendId = current.blendVoice;
+        const blendVoice = blendId ? nanoEdgeVoices.find(({ id }) => id === blendId) : undefined;
+        const blendWeight = current.blendWeight ?? nanoEdgeDefaults.blendWeight;
+        const noiseScale = current.noiseScale ?? nanoEdgeDefaults.noiseScale;
+        const creakScale = current.creakScale ?? nanoEdgeDefaults.creakScale;
+        const item = await relay.ui.select(
+          "Nano Edge TTS options",
+          [
+            {
+              value: "seed",
+              label: `Seed · ${seed}`,
+              description: "Deterministic noise seed for prosody and intonation (0+; default 0)",
+            },
+            {
+              value: "blendVoice",
+              label: `Blend voice · ${blendVoice ? `${blendVoice.label} (${blendVoice.group})` : "Off"}`,
+              description: `Mix a second Nano Edge voice with ${primaryLabel}`,
+            },
+            ...(blendVoice
+              ? [
+                  {
+                    value: "blendWeight",
+                    label: `Blend ratio · ${Math.round((1 - blendWeight) * 100)}% primary / ${Math.round(blendWeight * 100)}% blend`,
+                    description: "Share of the secondary voice in the blended timbre (10%–90%; default 50%)",
+                  },
+                ]
+              : []),
+            {
+              value: "noiseScale",
+              label: `Noise scale · ${noiseScale}`,
+              description: "Breathiness and decoder noise texture (0–2; default 1, 0 = cleanest)",
+            },
+            {
+              value: "creakScale",
+              label: `Creak scale · ${creakScale}`,
+              description: "Vocal fry / glottal jitter intensity (0–2; default 1, 0 = smooth)",
+            },
+            {
+              value: "reset",
+              label: "Reset Nano Edge options to defaults",
+              description: "Seed 0 · Blend off · Noise 1 · Creak 1",
+            },
+            ...(nested ? [{ value: "back", label: "Back to text-to-speech" }] : []),
+          ],
+          dialog,
+        );
+        if (!item || item === "back" || disposed) return;
+        if (item === "reset") {
+          storage.delete("nanoEdge.seed");
+          storage.delete("nanoEdge.blendVoice");
+          storage.delete("nanoEdge.blendWeight");
+          storage.delete("nanoEdge.noiseScale");
+          storage.delete("nanoEdge.creakScale");
+          await refreshPlayback();
+          relay.ui.toast("Nano Edge options reset to defaults.");
+        } else if (item === "seed") {
+          const input = await relay.ui.input(
+            "Nano Edge deterministic noise seed (0 or higher)",
+            "Blank or 0 uses the default seed",
+            { ...dialog, defaultValue: String(seed) },
+          );
+          if (input === undefined || disposed) continue;
+          const trimmed = input.trim();
+          const parsed = !trimmed || trimmed === "default" ? nanoEdgeDefaults.seed : parseTtsSeed(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast("Enter a whole number 0 or higher for the Nano Edge seed.", "warning");
+            continue;
+          }
+          if (parsed === nanoEdgeDefaults.seed) storage.delete("nanoEdge.seed");
+          else storage.set("nanoEdge.seed", parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Nano Edge seed: ${parsed}`);
+        } else if (item === "blendVoice") {
+          const picked = await pickBlendVoice("Nano Edge blend voice", primaryId, blendId, nanoEdgeVoices);
+          if (picked === undefined || disposed) continue;
+          if (!picked) {
+            storage.delete("nanoEdge.blendVoice");
+            await refreshPlayback();
+            relay.ui.toast("Nano Edge voice blending turned off.");
+          } else {
+            storage.set("nanoEdge.blendVoice", picked);
+            await refreshPlayback();
+            const label = nanoEdgeVoices.find(({ id }) => id === picked)?.label ?? picked;
+            relay.ui.toast(`Nano Edge blend voice: ${label}`);
+          }
+        } else if (item === "blendWeight") {
+          const parsed = await pickBlendWeight("Nano Edge blend ratio", blendWeight);
+          if (parsed === undefined || disposed) continue;
+          if (Math.abs(parsed - nanoEdgeDefaults.blendWeight) < 1e-6) storage.delete("nanoEdge.blendWeight");
+          else storage.set("nanoEdge.blendWeight", parsed);
+          await refreshPlayback();
+          relay.ui.toast(
+            `Nano Edge blend ratio: ${Math.round((1 - parsed) * 100)}% primary / ${Math.round(parsed * 100)}% blend`,
+          );
+        } else if (item === "noiseScale" || item === "creakScale") {
+          const isNoise = item === "noiseScale";
+          const currentVal = isNoise ? noiseScale : creakScale;
+          const defaultVal = isNoise ? nanoEdgeDefaults.noiseScale : nanoEdgeDefaults.creakScale;
+          const input = await relay.ui.input(
+            isNoise
+              ? "Nano Edge noise scale (0–2; 0 = cleanest, 1 = default)"
+              : "Nano Edge creak scale (0–2; 0 = smooth, 1 = default)",
+            "Blank resets to default (1)",
+            { ...dialog, defaultValue: String(currentVal) },
+          );
+          if (input === undefined || disposed) continue;
+          const trimmed = input.trim();
+          const parsed = !trimmed ? defaultVal : parseNanoEdgeScale(trimmed);
+          if (parsed === undefined) {
+            relay.ui.toast(`Enter a ${isNoise ? "noise" : "creak"} scale from 0 to 2.`, "warning");
+            continue;
+          }
+          const key = isNoise ? "nanoEdge.noiseScale" : "nanoEdge.creakScale";
+          if (parsed === defaultVal) storage.delete(key);
+          else storage.set(key, parsed);
+          await refreshPlayback();
+          relay.ui.toast(`Nano Edge ${isNoise ? "noise" : "creak"} scale: ${parsed}`);
+        }
       }
-      if (parsed === nanoEdgeDefaults.seed) storage.delete("nanoEdge.seed");
-      else storage.set("nanoEdge.seed", parsed);
-      await refreshPlayback();
-      relay.ui.toast(`Nano Edge seed: ${parsed}`);
       return;
     }
     if (engine === "audio8") {
@@ -1037,7 +1291,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           storage.delete("audio8.topK");
           await refreshPlayback();
           relay.ui.toast("Audio8 sampling and seed reset to defaults.");
-          if (!nested) return;
           continue;
         }
         if (item === "mode") {
@@ -1063,7 +1316,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             await refreshPlayback();
             relay.ui.toast(`Audio8 decoding mode: ${picked}`);
           }
-          if (!nested) return;
           continue;
         }
         if (item === "seed") {
@@ -1079,7 +1331,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             await refreshPlayback();
             relay.ui.toast("Audio8 seed: random");
           } else {
-            const parsed = parseNanoEdgeSeed(trimmed);
+            const parsed = parseTtsSeed(trimmed);
             if (parsed === undefined) {
               relay.ui.toast("Enter a whole number 0 or higher, or leave blank for random.", "warning");
               continue;
@@ -1088,12 +1340,10 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             await refreshPlayback();
             relay.ui.toast(`Audio8 seed: ${parsed}`);
           }
-          if (!nested) return;
           continue;
         }
         if (item === "reference") {
           await configureAudio8LocalReference(cwd);
-          if (!nested) return;
           continue;
         }
         const label =
@@ -1106,7 +1356,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         if (input === undefined || disposed) continue;
         const trimmed = input.trim();
         if (item === "temperature") {
-          const parsed = !trimmed ? audio8Defaults.temperature : parseAudio8Temperature(trimmed);
+          const parsed = !trimmed ? audio8Defaults.temperature : parseTtsTemperature(trimmed);
           if (parsed === undefined) {
             relay.ui.toast("Enter a temperature from 0.05 to 2.0.", "warning");
             continue;
@@ -1116,7 +1366,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           await refreshPlayback();
           relay.ui.toast(`Audio8 temperature: ${parsed}`);
         } else if (item === "topP") {
-          const parsed = !trimmed ? audio8Defaults.topP : parseAudio8TopP(trimmed);
+          const parsed = !trimmed ? audio8Defaults.topP : parseTtsTopP(trimmed);
           if (parsed === undefined) {
             relay.ui.toast("Enter a top-p value from 0.05 to 1.0.", "warning");
             continue;
@@ -1126,7 +1376,7 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           await refreshPlayback();
           relay.ui.toast(`Audio8 top-p: ${parsed}`);
         } else {
-          const parsed = !trimmed ? audio8Defaults.topK : parseAudio8TopK(trimmed);
+          const parsed = !trimmed ? audio8Defaults.topK : parseTtsTopK(trimmed);
           if (parsed === undefined) {
             relay.ui.toast("Enter a whole number from 0 to 200 for top-k.", "warning");
             continue;
@@ -1136,12 +1386,19 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           await refreshPlayback();
           relay.ui.toast(`Audio8 top-k: ${parsed}`);
         }
-        if (!nested) return;
       }
     }
   }
 
   async function setLanguage(value?: string) {
+    const engine = configuredEngine();
+    if (engine !== "qwen") {
+      relay.ui.toast(
+        `Spoken language only applies to Qwen3-TTS (current engine: ${ttsEngineLabel(engine, configuredSize())}). Switch with /voice synthesis qwen.`,
+        "warning",
+      );
+      return;
+    }
     const choice =
       value?.toLowerCase() ??
       (await relay.ui.select(
@@ -1163,6 +1420,14 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
   }
 
   async function setDelivery(value: string, nested = false) {
+    const engine = configuredEngine();
+    if (engine !== "qwen") {
+      relay.ui.toast(
+        `Vocal delivery only applies to Qwen3-TTS (current engine: ${ttsEngineLabel(engine, configuredSize())}). Switch with /voice synthesis qwen.`,
+        "warning",
+      );
+      return;
+    }
     const selected = storage.get("qwen.speaker");
     if (typeof selected === "string" && /^[0-9a-f-]{36}$/u.test(selected)) {
       const saved = (await designedSpeakers()).find(({ id }) => id === selected);
@@ -1455,7 +1720,10 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
                   {
                     value: "test-clone",
                     label: "Test on a new sentence",
-                    description: "Hear how the Base playback model reproduces this draft",
+                    description:
+                      configuredEngine() === "audio8"
+                        ? "Hear how Audio8 reproduces this draft"
+                        : "Hear how the Qwen Base playback model reproduces this draft",
                   },
                   { value: "accept", label: edit ? "Accept changes" : "Save and select voice" },
                 ]
@@ -1501,9 +1769,21 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             relay.ui.setEditorStatus("voice-draft-test", message && `${message} · /voice cancel-design to stop`);
           try {
             previewStatus("Preparing draft playback test");
-            python ??= await findQwenPython(signal);
+            const activeEngine = configuredEngine();
+            const testEngine = activeEngine === "audio8" ? "audio8" : "qwen";
+            python ??= await findQwenPython(signal, undefined, testEngine);
             const runtime = python;
-            const voice = { ...playback(), reference: file, referenceText: settings.sample };
+            const current = playback();
+            const voice =
+              testEngine === "audio8"
+                ? { ...current, engine: "audio8" as const, reference: file, referenceText: settings.sample }
+                : {
+                    ...current,
+                    engine: "qwen" as const,
+                    size: configuredSize(),
+                    reference: file,
+                    referenceText: settings.sample,
+                  };
             const language = voice.language && voice.language !== "auto" ? voice.language : settings.language;
             await withVoicePreview(signal, (previewSignal) =>
               playQwen(
@@ -1569,13 +1849,19 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             temporary = undefined;
           }
           if (disposed) return;
+          const activeEngine = configuredEngine();
+          const supportsDesign = activeEngine === "qwen" || activeEngine === "audio8";
           if (!deliveryEdit) {
             const designId = original?.id ?? basename(pending).slice(".draft-".length);
-            storage.set(configuredEngine() === "audio8" ? "audio8.speaker" : "qwen.speaker", designId);
+            storage.set(activeEngine === "audio8" ? "audio8.speaker" : "qwen.speaker", designId);
           }
           await refreshPlayback();
           relay.ui.toast(
-            deliveryEdit ? `Saved delivery for ${terminalText(label)}.` : `Saved and selected ${terminalText(label)}.`,
+            deliveryEdit
+              ? `Saved delivery for ${terminalText(label)}.`
+              : supportsDesign
+                ? `Saved and selected ${terminalText(label)}.`
+                : `Saved ${terminalText(label)}. Switch to Qwen3-TTS or Audio8 with /voice synthesis to use it.`,
           );
           return;
         }
@@ -2007,6 +2293,17 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         if (chosen === undefined) return;
         const picked = entries.find(({ id }) => id === chosen);
         if (!picked) return;
+        if (engine === "kokoro") {
+          const code = kokoroLangCodeForVoice(picked.id);
+          if (code === "j" || code === "z") {
+            try {
+              await findQwenPython(lifetime.signal, undefined, "kokoro", picked.id);
+            } catch (error) {
+              await reportVoiceError(error, "Kokoro voice setup", lifetime.signal);
+              continue;
+            }
+          }
+        }
         storage.set(storageKey, picked.id);
         await refreshPlayback();
         relay.ui.toast(`Speaker: ${picked.label}`);
@@ -2953,7 +3250,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             relay.ui.toast(`Cohere language: ${picked}`);
           }
         }
-        if (!nested) return;
       }
       return;
     }
@@ -3072,7 +3368,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             break;
           }
         }
-        if (!nested) return;
       }
       return;
     }
@@ -3110,7 +3405,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         else storage.set("stt.voxtral.delayMs", parsed);
         applySttOptions();
         relay.ui.toast(`Voxtral transcription delay: ${parsed} ms`);
-        if (!nested) return;
       }
       return;
     }
@@ -3234,7 +3528,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             );
           }
         }
-        if (!nested) return;
       }
       return;
     }
@@ -3359,7 +3652,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             relay.ui.toast(`Speculative drafting: ${picked}`);
           }
         }
-        if (!nested) return;
       }
       return;
     }
@@ -3394,7 +3686,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             relay.ui.toast(`Whisper language: ${picked}`);
           }
         }
-        if (!nested) return;
       }
       return;
     }
@@ -3462,7 +3753,6 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
             );
           }
         }
-        if (!nested) return;
       }
       return;
     }
@@ -3575,15 +3865,28 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
     }
     if (engine === "kokoro") {
       const voice = kokoroVoices.find(({ id }) => id === options.speaker);
-      return `${voice ? `${voice.label} (${voice.id})` : (options.speaker ?? kokoroDefaults.voice)} · ${options.speed ?? 1}×`;
+      const blend = options.blendVoice ? kokoroVoices.find(({ id }) => id === options.blendVoice) : undefined;
+      const weightPct = Math.round((options.blendWeight ?? kokoroDefaults.blendWeight) * 100);
+      return [
+        voice ? `${voice.label} (${voice.id})` : (options.speaker ?? kokoroDefaults.voice),
+        `${options.speed ?? 1}×`,
+        ...(blend ? [`blend ${blend.label} (${weightPct}%)`] : []),
+      ].join(" · ");
     }
     if (engine === "nano-edge") {
       const voice = nanoEdgeVoices.find(({ id }) => id === options.speaker);
+      const blend = options.blendVoice ? nanoEdgeVoices.find(({ id }) => id === options.blendVoice) : undefined;
+      const weightPct = Math.round((options.blendWeight ?? nanoEdgeDefaults.blendWeight) * 100);
       const seed = options.seed ?? nanoEdgeDefaults.seed;
+      const noiseScale = options.noiseScale ?? nanoEdgeDefaults.noiseScale;
+      const creakScale = options.creakScale ?? nanoEdgeDefaults.creakScale;
       return [
         voice ? `${voice.label} (${voice.id})` : (options.speaker ?? nanoEdgeDefaults.voice),
         `${options.speed ?? 1}×`,
+        ...(blend ? [`blend ${blend.label} (${weightPct}%)`] : []),
         ...(seed !== nanoEdgeDefaults.seed ? [`seed ${seed}`] : []),
+        ...(noiseScale !== nanoEdgeDefaults.noiseScale ? [`noise ${noiseScale}`] : []),
+        ...(creakScale !== nanoEdgeDefaults.creakScale ? [`creak ${creakScale}`] : []),
       ].join(" · ");
     }
     if (engine === "audio8") {
@@ -3835,6 +4138,9 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
         }
       }
       current.playback = resolvedPlayback;
+      if (current.spokenReplies) {
+        current.verifiedPlaybackKey = `${resolvedPlayback.engine ?? "qwen"}:${resolvedPlayback.speaker ?? ""}`;
+      }
       const initialPlayback = current.playback;
       await runLocalVoice(
         {
@@ -4131,7 +4437,27 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
           current.controls?.setMuted(current.muted);
           relay.ui.toast(current.muted ? "Microphone muted" : "Microphone unmuted");
         } else {
-          current.spokenReplies = value ? value === "on" : !current.spokenReplies;
+          const nextSpoken = value ? value === "on" : !current.spokenReplies;
+          if (nextSpoken && !current.spokenReplies) {
+            const activePlayback = current.playback ?? playback();
+            const playbackKey = `${activePlayback.engine ?? "qwen"}:${activePlayback.speaker ?? ""}`;
+            if (current.verifiedPlaybackKey !== playbackKey) {
+              try {
+                await findQwenPython(
+                  lifetime.signal,
+                  undefined,
+                  activePlayback.engine ?? "qwen",
+                  activePlayback.speaker,
+                );
+              } catch (error) {
+                await reportVoiceError(error, "Voice playback setup", lifetime.signal);
+                return;
+              }
+              if (disposed || session !== current) return;
+              current.verifiedPlaybackKey = playbackKey;
+            }
+          }
+          current.spokenReplies = nextSpoken;
           if (!current.spokenReplies) {
             current.speechRevision++;
             const pending = current.typed ?? current.pending;
@@ -4389,26 +4715,45 @@ export const voicePlugin: RelayPluginFactory = (relay) => {
                         description: `Pitch shift ${currentPlayback.pitchShift ?? 0} st · pitch range ${currentPlayback.pitchRange ?? 1}× · pause ${currentPlayback.pauseMs ?? tinyVocaDefaults.pauseMs} ms`,
                       },
                     ]
-                  : engine === "nano-edge"
+                  : engine === "kokoro"
                     ? [
                         {
                           value: "tts-options",
-                          label: "Nano Edge seed",
-                          description: `Deterministic noise seed · ${currentPlayback.seed ?? 0}`,
+                          label: "Voice blending",
+                          description: currentPlayback.blendVoice
+                            ? `${kokoroVoices.find(({ id }) => id === currentPlayback.blendVoice)?.label ?? currentPlayback.blendVoice} (${Math.round((currentPlayback.blendWeight ?? kokoroDefaults.blendWeight) * 100)}%)`
+                            : "Off",
                         },
                       ]
-                    : engine === "audio8"
+                    : engine === "nano-edge"
                       ? [
                           {
                             value: "tts-options",
-                            label: "Audio8 decoding & cloning",
-                            description:
-                              currentPlayback.doSample === false
-                                ? `Greedy${currentPlayback.seed !== undefined ? ` · seed ${currentPlayback.seed}` : ""}`
-                                : `Sampling · temp ${currentPlayback.temperature ?? audio8Defaults.temperature} · top-p ${currentPlayback.topP ?? audio8Defaults.topP} · top-k ${currentPlayback.topK ?? audio8Defaults.topK}${currentPlayback.seed !== undefined ? ` · seed ${currentPlayback.seed}` : ""}`,
+                            label: "Nano Edge voice controls",
+                            description: [
+                              `Seed ${currentPlayback.seed ?? nanoEdgeDefaults.seed}`,
+                              ...(currentPlayback.blendVoice
+                                ? [
+                                    `blend ${nanoEdgeVoices.find(({ id }) => id === currentPlayback.blendVoice)?.label ?? currentPlayback.blendVoice} (${Math.round((currentPlayback.blendWeight ?? nanoEdgeDefaults.blendWeight) * 100)}%)`,
+                                  ]
+                                : ["blend off"]),
+                              `noise ${currentPlayback.noiseScale ?? nanoEdgeDefaults.noiseScale}`,
+                              `creak ${currentPlayback.creakScale ?? nanoEdgeDefaults.creakScale}`,
+                            ].join(" · "),
                           },
                         ]
-                      : [];
+                      : engine === "audio8"
+                        ? [
+                            {
+                              value: "tts-options",
+                              label: "Audio8 decoding & cloning",
+                              description:
+                                currentPlayback.doSample === false
+                                  ? `Greedy${currentPlayback.seed !== undefined ? ` · seed ${currentPlayback.seed}` : ""}`
+                                  : `Sampling · temp ${currentPlayback.temperature ?? audio8Defaults.temperature} · top-p ${currentPlayback.topP ?? audio8Defaults.topP} · top-k ${currentPlayback.topK ?? audio8Defaults.topK}${currentPlayback.seed !== undefined ? ` · seed ${currentPlayback.seed}` : ""}`,
+                            },
+                          ]
+                        : [];
             const choice = await relay.ui.select(
               "Text-to-speech settings",
               [

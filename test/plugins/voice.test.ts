@@ -837,42 +837,71 @@ test("switches TTS engines and exposes per-model voices, options, and test sampl
     const nemotronTranscript = shownDialogs.at(-1)!.options.map((o) => (typeof o === "string" ? o : o.value));
     expect(nemotronTranscript).toContain("nemotron");
 
-    // Kokoro: language-grouped voices + French sample in /voice test + hides non-Kokoro settings
+    // Nested Qwen settings -> Sampling & streaming omits duplicate language/delivery rows
+    dialogChoices.push("tts", "tts-options", undefined, undefined, undefined);
+    await command.run("settings", context);
+    const nestedQwenValues = shownDialogs.at(-3)!.options.map((o) => (typeof o === "string" ? o : o.value));
+    expect(shownDialogs.at(-3)?.title).toBe("Qwen3-TTS sampling & streaming");
+    expect(nestedQwenValues).not.toContain("language");
+    expect(nestedQwenValues).not.toContain("delivery");
+    expect(nestedQwenValues).toContain("temperature");
+
+    // Kokoro: language-grouped voices + voice blending + French sample + non-Qwen command guards
     await command.run("synthesis kokoro", context);
+    await command.run("language english", context);
+    expect(notices.at(-1)).toContain("only applies to Qwen3-TTS");
+    await command.run("delivery calm", context);
+    expect(notices.at(-1)).toContain("only applies to Qwen3-TTS");
     dialogChoices.push("tts", undefined, undefined);
     await command.run("settings", context);
     const kokoroSettingsValues = shownDialogs.at(-2)!.options.map((o) => (typeof o === "string" ? o : o.value));
     expect(kokoroSettingsValues).not.toContain("language");
     expect(kokoroSettingsValues).not.toContain("delivery");
-    expect(kokoroSettingsValues).not.toContain("tts-options");
+    expect(kokoroSettingsValues).toContain("tts-options");
     expect(kokoroSettingsValues).not.toContain("custom-voices");
     dialogChoices.push("f", "ff_siwis");
     await command.run("speaker", context);
     expect(notices.at(-1)).toBe("Speaker: Siwis (F)");
+    dialogChoices.push("blendVoice", "af_bella", "blendWeight", "0.25");
+    await command.run("tts-options", context);
+    await command.run("status", context);
+    expect(notices.at(-1)).toContain("Kokoro 82M · Siwis (F) (ff_siwis) · 1× · blend Bella (F) (25%)");
     await command.run("test", context);
     expect(play.mock.calls.at(-1)?.[0]).toContain("Bonjour");
-    expect(play.mock.calls.at(-1)?.[1]).toMatchObject({ engine: "kokoro", speaker: "ff_siwis" });
+    expect(play.mock.calls.at(-1)?.[1]).toMatchObject({
+      engine: "kokoro",
+      speaker: "ff_siwis",
+      blendVoice: "af_bella",
+      blendWeight: 0.25,
+    });
 
-    // Nano Edge: English accent picker + deterministic seed
+    // Nano Edge: English accent picker + seed, voice blending, noise & creak scales in one session
     await command.run("synthesis nano-edge", context);
     dialogChoices.push("b", "bm_george");
     await command.run("speaker", context);
     expect(notices.at(-1)).toBe("Speaker: George (M)");
-    inputs.push("42");
+    dialogChoices.push("seed", "blendVoice", "bf_emma", "blendWeight", "0.75", "noiseScale", "creakScale");
+    inputs.push("42", "0.6", "1.3");
     await command.run("tts-options", context);
     await command.run("status", context);
-    expect(notices.at(-1)).toContain("Nano Edge TTS · George (M) (bm_george) · 1× · seed 42");
+    expect(notices.at(-1)).toContain(
+      "Nano Edge TTS · George (M) (bm_george) · 1× · blend Emma (F) (75%) · seed 42 · noise 0.6 · creak 1.3",
+    );
+    await command.run("test", context);
+    expect(play.mock.calls.at(-1)?.[1]).toMatchObject({
+      engine: "nano-edge",
+      speaker: "bm_george",
+      seed: 42,
+      blendVoice: "bf_emma",
+      blendWeight: 0.75,
+      noiseScale: 0.6,
+      creakScale: 1.3,
+    });
 
-    // Audio8: sampling vs greedy, seed, and local reference audio zero-shot cloning
+    // Audio8: sampling vs greedy, seed, and local reference audio zero-shot cloning (including path retry)
     await command.run("synthesis audio8", context);
-    dialogChoices.push("temperature");
-    inputs.push("0.85");
-    await command.run("tts-options", context);
-    dialogChoices.push("topK");
-    inputs.push("40");
-    await command.run("tts-options", context);
-    dialogChoices.push("seed");
-    inputs.push("1337");
+    dialogChoices.push("temperature", "topK", "seed");
+    inputs.push("0.85", "40", "1337");
     await command.run("tts-options", context);
     dialogChoices.push("tts", undefined, undefined);
     await command.run("settings", context);
@@ -890,7 +919,7 @@ test("switches TTS engines and exposes per-model voices, options, and test sampl
     const localRefPath = join(root, "clone-sample.wav");
     await Bun.write(localRefPath, "RIFFfixture");
     dialogChoices.push("choose-local");
-    inputs.push("clone-sample.wav", "Hello from my reference recording.");
+    inputs.push("missing-typo.wav", "clone-sample.wav", "Hello from my reference recording.");
     await command.run("speaker", context);
     expect(notices.at(-1)).toBe("Audio8 local reference: clone-sample.wav");
     dialogChoices.push("mode", "greedy");

@@ -251,19 +251,19 @@ export function parseTinyVocaPitchRange(input: string): number | undefined {
   return parseBoundedNumber(input, 0.5, 2);
 }
 
-export function parseNanoEdgeSeed(input: string): number | undefined {
+export function parseTtsSeed(input: string): number | undefined {
   return parseBoundedInteger(input, 0, 2_147_483_647);
 }
 
-export function parseAudio8Temperature(input: string): number | undefined {
+export function parseTtsTemperature(input: string): number | undefined {
   return parseBoundedNumber(input, 0.05, 2);
 }
 
-export function parseAudio8TopP(input: string): number | undefined {
+export function parseTtsTopP(input: string): number | undefined {
   return parseBoundedNumber(input, 0.05, 1);
 }
 
-export function parseAudio8TopK(input: string): number | undefined {
+export function parseTtsTopK(input: string): number | undefined {
   return parseBoundedInteger(input, 0, 200);
 }
 

@@ -55,15 +55,17 @@ import {
   kokoroVoices,
   nanoEdgeRepo,
   nanoEdgeVoices,
-  parseAudio8Temperature,
-  parseAudio8TopK,
-  parseAudio8TopP,
-  parseNanoEdgeSeed,
+  parseBlendWeight,
+  parseNanoEdgeScale,
   parseQwenRepetitionPenalty,
   parseQwenStreamingInterval,
   parseTinyVocaPauseMs,
   parseTinyVocaPitchRange,
   parseTinyVocaPitchShift,
+  parseTtsSeed,
+  parseTtsTemperature,
+  parseTtsTopK,
+  parseTtsTopP,
   tinyVocaRepo,
   tinyVocaVoices,
   ttsEngineLabel,
@@ -1193,14 +1195,19 @@ test("builds per-model TTS payloads, progress labels, speed routing, and paramet
   expect(parseTinyVocaPitchShift("7")).toBeUndefined();
   expect(parseTinyVocaPitchRange("0.5")).toBe(0.5);
   expect(parseTinyVocaPitchRange("2.5")).toBeUndefined();
-  expect(parseNanoEdgeSeed("42")).toBe(42);
-  expect(parseNanoEdgeSeed("-1")).toBeUndefined();
-  expect(parseAudio8Temperature("0.7")).toBe(0.7);
-  expect(parseAudio8Temperature("0.01")).toBeUndefined();
-  expect(parseAudio8TopP("0.9")).toBe(0.9);
-  expect(parseAudio8TopP("1.2")).toBeUndefined();
-  expect(parseAudio8TopK("50")).toBe(50);
-  expect(parseAudio8TopK("250")).toBeUndefined();
+  expect(parseTtsSeed("42")).toBe(42);
+  expect(parseTtsSeed("-1")).toBeUndefined();
+  expect(parseTtsTemperature("0.7")).toBe(0.7);
+  expect(parseTtsTemperature("0.01")).toBeUndefined();
+  expect(parseTtsTopP("0.9")).toBe(0.9);
+  expect(parseTtsTopP("1.2")).toBeUndefined();
+  expect(parseTtsTopK("50")).toBe(50);
+  expect(parseTtsTopK("250")).toBeUndefined();
+  expect(parseBlendWeight("30%")).toBe(0.3);
+  expect(parseBlendWeight("0.75")).toBe(0.75);
+  expect(parseBlendWeight("5%")).toBeUndefined();
+  expect(parseNanoEdgeScale("1.25")).toBe(1.25);
+  expect(parseNanoEdgeScale("2.5")).toBeUndefined();
   expect(parseTinyVocaPauseMs("150ms")).toBe(150);
   expect(parseTinyVocaPauseMs("0")).toBe(0);
   expect(parseTinyVocaPauseMs("1500")).toBeUndefined();
