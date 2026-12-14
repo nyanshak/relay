@@ -109,6 +109,9 @@ test("bundled /voice validates and remembers a downloaded model directory", asyn
       "qwen3-asr",
       "nemotron-streaming",
       "voxtral-realtime",
+      "oruk-fourier-2b",
+      "thewhisper-large-v3-turbo",
+      "cohere-transcribe-2.0-nano",
     ]);
     const catalogNamedDir = join(root, "config", "relay", "voice", "models", "whisper-tiny");
     for (const name of ["spectrogram.onnx", "sequence.onnx", "vocab.txt"]) {

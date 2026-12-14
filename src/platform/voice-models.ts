@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, rename, rm, rmdir, stat } from "node:fs/promises
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { getConfigDir } from "./paths";
-import { mlxVoiceOffers, type MlxVoiceOffer } from "./voice-mlx-models";
+import { mlxVoiceOffers, type MlxGenerateOptions, type MlxVoiceOffer } from "./voice-mlx-models";
 
 type ModelEntry = readonly [
   id: string,
@@ -166,7 +166,12 @@ export async function voiceModelArgs(directory: string): Promise<string[] | unde
 
 export type VoiceRecognizer =
   | { readonly backend: "sherpa"; readonly args: string[] }
-  | { readonly backend: "mlx"; readonly directory: string; readonly modelType: string };
+  | {
+      readonly backend: "mlx";
+      readonly directory: string;
+      readonly modelType: string;
+      readonly generateOptions?: MlxGenerateOptions;
+    };
 
 export async function voiceRecognizer(directory: string): Promise<VoiceRecognizer | undefined> {
   const args = await voiceModelArgs(directory);
@@ -188,7 +193,14 @@ export async function voiceRecognizer(directory: string): Promise<VoiceRecognize
         return file?.isFile() && file.size === bytes;
       }),
     );
-    if (sizes.every(Boolean)) return { backend: "mlx", directory, modelType: offer.modelType };
+    if (sizes.every(Boolean)) {
+      return {
+        backend: "mlx",
+        directory,
+        modelType: offer.modelType,
+        ...(offer.generateOptions ? { generateOptions: offer.generateOptions } : {}),
+      };
+    }
   }
 }
 
@@ -237,7 +249,7 @@ export async function downloadVoiceModel(
       throw new Error(message); // effect-shape-allow: never replace files Relay does not own.
     }
     if (await voiceRecognizer(target)) return;
-    throw new Error("The installed model is incomplete. Remove it with /voice remove, then download it again."); // effect-shape-allow: surface the recovery path.
+    await rm(target, { recursive: true, force: true });
   }
   await mkdir(root, { recursive: true });
   const stage = await mkdtemp(join(root, ".download-"));
@@ -301,8 +313,13 @@ async function publishVoiceModel(
   try {
     await mkdir(target);
   } catch (error) {
-    if ((await isManagedInstall(target, id)) && (await voiceRecognizer(target))) return;
-    throw error; // effect-shape-allow: a concurrently created directory is not ours to replace.
+    if (await isManagedInstall(target, id)) {
+      if (await voiceRecognizer(target)) return;
+      await rm(target, { recursive: true, force: true });
+      await mkdir(target);
+    } else {
+      throw error; // effect-shape-allow: a concurrently created directory is not ours to replace.
+    }
   }
   try {
     signal.throwIfAborted();
@@ -325,7 +342,8 @@ async function downloadMlxVoiceFiles(
   onProgress?.({ phase: "downloading", bytes: downloaded, totalBytes });
   for (const [name, size, digest] of offer.files) {
     signal.throwIfAborted();
-    const url = `https://huggingface.co/${offer.repo}/resolve/${offer.revision}/${encodeURIComponent(name)}`;
+    const remotePath = (offer.subdir ? `${offer.subdir}/${name}` : name).split("/").map(encodeURIComponent).join("/");
+    const url = `https://huggingface.co/${offer.repo}/resolve/${offer.revision}/${remotePath}`;
     const response = await fetchFile(url, { signal });
     if (!response.ok || !response.body)
       throw new Error(`Voice model download failed for ${name} (HTTP ${response.status}).`); // effect-shape-allow: report download failure without installing partial weights.

@@ -42,10 +42,14 @@ test("discovers complete Relay models, not staging folders or foreign cache layo
     await rm(join(model, "fusion.onnx"));
     expect(await listVoiceModels(root)).toEqual([]);
     expect(await listManagedVoiceModels(root)).toEqual([model]);
-    await expect(downloadVoiceModel("parakeet-v2", AbortSignal.timeout(200), root)).rejects.toThrow(
-      "Remove it with /voice remove",
-    );
-    await removeVoiceModel("parakeet-v2", root);
+    const retried: string[] = [];
+    await expect(
+      downloadVoiceModel("parakeet-v2", AbortSignal.timeout(200), root, async (url) => {
+        retried.push(url);
+        return new Response("corrupted retry");
+      }),
+    ).rejects.toThrow("checksum mismatch");
+    expect(retried).toHaveLength(1);
     expect(await listManagedVoiceModels(root)).toEqual([]);
     expect(await readdir(root)).toContain("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8");
   } finally {
@@ -152,9 +156,60 @@ test("pins and verifies MLX model downloads and only discovers complete local ch
   }
 });
 
+test("resolves MLX subdir URLs and returns model-specific generateOptions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "relay-mlx-subdir-test-"));
+  const signal = AbortSignal.timeout(2000);
+  try {
+    const oruk = voiceModelCatalog.find(({ id }) => id === "oruk-fourier-2b");
+    if (!oruk || !("repo" in oruk)) throw new Error("Expected Oruk Fourier 2B download metadata");
+    const fetched: string[] = [];
+    await expect(
+      downloadVoiceModel(oruk.id, signal, root, async (url) => {
+        fetched.push(url);
+        return new Response("corrupted file");
+      }),
+    ).rejects.toThrow("checksum mismatch");
+    expect(fetched).toEqual([
+      `https://huggingface.co/${oruk.repo}/resolve/${oruk.revision}/mlx/8bit/${oruk.files[0]![0]}`,
+    ]);
+
+    for (const [id, expectedModelType, expectedOptions] of [
+      ["oruk-fourier-2b", "qwen3_asr", { language: "English" }],
+      ["thewhisper-large-v3-turbo", "whisper", { temperature: 0 }],
+      ["cohere-transcribe-2.0-nano", "cohere_asr_v2", { language: "en", transcript_mode: "clean" }],
+    ] as const) {
+      const offer = voiceModelCatalog.find((entry) => entry.id === id);
+      if (!offer || !("repo" in offer)) throw new Error(`Expected MLX metadata for ${id}`);
+      const modelDir = join(root, offer.id);
+      for (const [name, size] of offer.files) {
+        const file = join(modelDir, name);
+        const config = JSON.stringify({ model_type: offer.modelType });
+        await Bun.write(file, name === "config.json" ? config.padEnd(size) : "");
+        if (name !== "config.json") await truncate(file, size);
+      }
+      await Bun.write(join(modelDir, ".relay-voice-install"), offer.id);
+      expect(await voiceRecognizer(modelDir)).toEqual({
+        backend: "mlx",
+        directory: modelDir,
+        modelType: expectedModelType,
+        generateOptions: expectedOptions,
+      });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("lists only speech recognition downloads up to 10 GB", () => {
   expect(voiceModelCatalog.map(({ id }) => id)).toEqual(
-    expect.arrayContaining(["qwen3-asr", "nemotron-streaming", "voxtral-realtime"]),
+    expect.arrayContaining([
+      "qwen3-asr",
+      "nemotron-streaming",
+      "voxtral-realtime",
+      "oruk-fourier-2b",
+      "thewhisper-large-v3-turbo",
+      "cohere-transcribe-2.0-nano",
+    ]),
   );
   expect(voiceModelCatalog.some(({ id }) => id === "nemotron-3.5-transcribe")).toBe(false);
   for (const offer of voiceModelCatalog) {
