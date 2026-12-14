@@ -377,14 +377,24 @@ export function speechProgressLabel({ phase, model }: QwenSpeechProgress): strin
 
 // One-shot requests use a file argument; the session worker uses newline-delimited JSON.
 const synthesis = `
-import contextlib, importlib.util, json, math, os, re, sys, wave
+import contextlib, importlib, importlib.util, json, math, os, re, sys, wave
 from pathlib import Path
+import numpy as np
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+with contextlib.redirect_stdout(sys.stderr):
+    import mlx.core as mx
+    from mlx_audio.tts import load as load_mlx_tts
+    from mlx_audio.utils import DEFAULT_ALLOW_PATTERNS
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None
 
 def phase(name):
     print("RELAY_QWEN_PHASE:" + name, file=sys.stderr, flush=True)
 
 def write_pcm(file, chunks, expected_sr=None):
-    import numpy as np
     peak = 0.0
     sr = expected_sr
     out = []
@@ -409,8 +419,6 @@ def write_pcm(file, chunks, expected_sr=None):
         wav_file.writeframesraw((np.clip(merged, -1, 1) * 32767).astype("<i2").tobytes())
 
 def download_cached(repo, allow_patterns, checker):
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
     try:
         path = Path(snapshot_download(repo, local_files_only=True, allow_patterns=allow_patterns))
     except LocalEntryNotFoundError:
@@ -439,14 +447,15 @@ def qwen_complete(path):
     return (path / "model.safetensors").is_file()
 
 def load_tiny_voca(repo):
-    import numpy as np, onnxruntime as ort
+    if ort is None:
+        raise RuntimeError("onnxruntime is required for Tiny Voca English.")
     patterns = ["onnx/*", "phonemizer/*", "code/dizione/*"]
     required = ["onnx/model.onnx", "onnx/model.json", "phonemizer/lexicon.tsv", "code/dizione/__init__.py"]
     path = download_cached(repo, patterns, lambda p: all((p / r).is_file() for r in required))
     phase("loading")
     os.environ["DIZIONE_DATA"] = str(path / "phonemizer")
     sys.path.insert(0, str(path / "code"))
-    import dizione
+    dizione = importlib.import_module("dizione")
     meta = json.loads((path / "onnx" / "model.json").read_text())
     rate = int(meta.get("sample_rate", 24000))
     max_tokens = int(meta.get("max_tokens", 512)) - 12
@@ -515,6 +524,8 @@ def load_tiny_voca(repo):
     return run
 
 def load_nano_edge(repo):
+    if ort is None:
+        raise RuntimeError("onnxruntime is required for Nano Edge TTS.")
     patterns = ["onnx_tts.py", "nano_frontend.py", "config.json", "voices.safetensors", "frontend/*", "onnx/*"]
     required = ["onnx_tts.py", "nano_frontend.py", "config.json", "voices.safetensors", "onnx/decoder.onnx", "onnx/text_encoder.onnx", "onnx/text_frames.onnx"]
     path = download_cached(repo, patterns, lambda p: all((p / r).is_file() for r in required))
@@ -569,15 +580,13 @@ def load_nano_edge(repo):
     return run
 
 def load_kokoro(repo):
-    from mlx_audio.tts import load
     patterns = ["config.json", "kokoro-v1_0.safetensors", "voices/*"]
     required = ["config.json", "kokoro-v1_0.safetensors"]
     path = download_cached(repo, patterns, lambda p: all((p / r).is_file() for r in required))
     phase("loading")
-    model = load(str(path), model_type="kokoro")
+    model = load_mlx_tts(str(path), model_type="kokoro")
 
     def load_pack(name):
-        import mlx.core as mx
         loaded = mx.load(str(path / "voices" / f"{name}.safetensors"))
         if isinstance(loaded, dict):
             return next(iter(loaded.values()))
@@ -607,12 +616,11 @@ def load_kokoro(repo):
     return run
 
 def load_audio8(repo):
-    from mlx_audio.tts import load
     patterns = ["config.json", "generation_config.json", "model.safetensors", "codec.safetensors", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"]
     required = ["config.json", "model.safetensors", "codec.safetensors", "tokenizer.json"]
     path = download_cached(repo, patterns, lambda p: all((p / r).is_file() for r in required))
     phase("loading")
-    model = load(str(path), model_type="arktts")
+    model = load_mlx_tts(str(path), model_type="arktts")
 
     def run(request, file):
         phase("generating")
@@ -622,11 +630,9 @@ def load_audio8(repo):
     return run
 
 def load_qwen(repo):
-    from mlx_audio.tts import load
-    from mlx_audio.utils import DEFAULT_ALLOW_PATTERNS
     path = download_cached(repo, DEFAULT_ALLOW_PATTERNS, qwen_complete)
     phase("loading")
-    model = load(str(path))
+    model = load_mlx_tts(str(path))
 
     def run(request, file):
         phase("generating")

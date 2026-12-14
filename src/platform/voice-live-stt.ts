@@ -3,6 +3,9 @@ import base64, contextlib, inspect, json, sys, time
 import mlx.core as mx
 import numpy as np
 from mlx_audio.stt import load
+from mlx_audio.stt.models.whisper.audio import log_mel_spectrogram
+from mlx_audio.stt.models.whisper.streaming import StreamingConfig, StreamingDecoder
+from mlx_audio.stt.utils import merge_hotwords
 
 def emit(kind, text=None):
     print(json.dumps({"id": active, "kind": kind, "text": text}), file=sys.__stdout__, flush=True)
@@ -63,10 +66,6 @@ with contextlib.redirect_stdout(sys.stderr):
         and model_type == "whisper"
         and getattr(model, "alignment_heads", None) is not None
     )
-    if whisper_streaming:
-        from mlx_audio.stt.models.whisper.audio import log_mel_spectrogram
-        from mlx_audio.stt.models.whisper.streaming import StreamingConfig, StreamingDecoder
-        from mlx_audio.stt.utils import merge_hotwords
     call_options = {} if (native_streaming or whisper_streaming) else build_call_options(model, gen_options)
 
     active = None
