@@ -208,4 +208,42 @@ describe("PluginDialogModal", () => {
       app?.renderer.destroy();
     }
   });
+
+  test("scales visible select rows on taller terminals and handles wide CJK labels without clipping", async () => {
+    const colors = getColors();
+    const [dialog] = createSignal<PluginDialogState | null>({
+      id: 6,
+      kind: "select",
+      plugin,
+      title: "Tall CJK menu",
+      selectedIndex: 0,
+      items: [
+        { value: "cjk", label: "日本語カスタム音声", description: "Wide CJK voice label alignment" },
+        ...Array.from({ length: 11 }, (_, i) => ({
+          value: `item-${i + 1}`,
+          label: `Option ${i + 1}`,
+          description: `Description ${i + 1}`,
+        })),
+      ],
+    });
+    let app: Awaited<ReturnType<typeof testRender>> | undefined;
+    try {
+      app = await testRender(
+        () => (
+          <box width="100%" height="100%" backgroundColor={colors.bg}>
+            <PluginDialogModal dialog={dialog} onCancel={() => {}} />
+          </box>
+        ),
+        { width: 88, height: 32, targetFps: 30 },
+      );
+      await app.renderOnce();
+      const frame = app.captureCharFrame();
+      expect(frame).toContain("日本語カスタム音声");
+      expect(frame).toContain("Wide CJK voice label alignment");
+      expect(frame).toContain("Option 11");
+      expect(frame).not.toContain("1-8 of 12");
+    } finally {
+      app?.renderer.destroy();
+    }
+  });
 });

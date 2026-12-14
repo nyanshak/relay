@@ -23,7 +23,8 @@ export interface PluginDialogModalProps {
 }
 
 const CURSOR = "▌";
-const SELECT_VISIBLE_ROWS = 8;
+const SELECT_MIN_VISIBLE_ROWS = 8;
+const SELECT_MAX_VISIBLE_ROWS = 14;
 const SELECT_COLUMN_GAP = 2;
 const COLORED_CONFIRM_DETAIL_LABELS = new Set(["Job:", "Script:", "Cache:"]);
 
@@ -54,8 +55,10 @@ export function PluginDialogModal(props: PluginDialogModalProps) {
     const base = 4;
     if (dialog.kind === "confirm")
       return clampDimension(base + wrapText(dialog.message, width).length + 3, UI_MODAL_MIN_HEIGHT, maxHeight());
-    if (dialog.kind === "select")
-      return clampDimension(base + Math.max(1, Math.min(SELECT_VISIBLE_ROWS, dialog.items.length)) + 2, 9, maxHeight());
+    if (dialog.kind === "select") {
+      const visibleLimit = clampDimension(dims().height - 10, SELECT_MIN_VISIBLE_ROWS, SELECT_MAX_VISIBLE_ROWS);
+      return clampDimension(base + Math.max(1, Math.min(visibleLimit, dialog.items.length)) + 2, 9, maxHeight());
+    }
     if (dialog.kind === "editor") return clampDimension(Math.floor(dims().height * 0.65), 12, maxHeight());
     return clampDimension(9, UI_MODAL_MIN_HEIGHT, maxHeight());
   };
@@ -178,6 +181,18 @@ function confirmDetailLine(line: string): { readonly label: string; readonly val
   return { label: `${match[1]} `, value: match[2] };
 }
 
+function truncateCellsEnd(text: string, maxCells: number): string {
+  if (maxCells <= 0) return "";
+  if (Bun.stringWidth(text) <= maxCells) return text;
+  if (maxCells === 1) return "…";
+  return `${takeCells(text, maxCells - 1)}…`;
+}
+
+function padCellsEnd(text: string, targetCells: number): string {
+  const padding = Math.max(0, targetCells - Bun.stringWidth(text));
+  return padding > 0 ? `${text}${" ".repeat(padding)}` : text;
+}
+
 function selectColumnLayout(
   items: readonly PluginDialogNormalizedSelectItem[],
   width: number,
@@ -186,8 +201,8 @@ function selectColumnLayout(
   let maxLabel = 0;
   let maxDescription = 0;
   for (const item of items) {
-    maxLabel = Math.max(maxLabel, item.label.length);
-    if (item.description) maxDescription = Math.max(maxDescription, item.description.length);
+    maxLabel = Math.max(maxLabel, Bun.stringWidth(item.label));
+    if (item.description) maxDescription = Math.max(maxDescription, Bun.stringWidth(item.description));
   }
   if (maxDescription === 0 || available <= SELECT_COLUMN_GAP + 1) {
     return { available, columnLabelWidth: available };
@@ -210,20 +225,22 @@ function formatSelectRow(
 ): { readonly label: string; readonly description: string } {
   const description = item.description ?? "";
   if (!description || available <= SELECT_COLUMN_GAP + 1) {
-    return { label: truncateTextEnd(item.label, available), description: "" };
+    return { label: truncateCellsEnd(item.label, available), description: "" };
   }
   const contentBudget = available - SELECT_COLUMN_GAP;
+  const labelCells = Bun.stringWidth(item.label);
+  const descCells = Bun.stringWidth(description);
   const rowLabelWidth =
-    item.label.length + description.length <= contentBudget
-      ? Math.max(item.label.length, Math.min(columnLabelWidth, contentBudget - description.length))
-      : Math.min(item.label.length, columnLabelWidth);
+    labelCells + descCells <= contentBudget
+      ? Math.max(labelCells, Math.min(columnLabelWidth, contentBudget - descCells))
+      : Math.min(labelCells, columnLabelWidth);
   const rowDescWidth = Math.max(0, contentBudget - rowLabelWidth);
   if (rowDescWidth === 0) {
-    return { label: truncateTextEnd(item.label, available), description: "" };
+    return { label: truncateCellsEnd(item.label, available), description: "" };
   }
   return {
-    label: `${truncateTextEnd(item.label, rowLabelWidth).padEnd(rowLabelWidth)}${" ".repeat(SELECT_COLUMN_GAP)}`,
-    description: truncateTextEnd(description, rowDescWidth),
+    label: `${padCellsEnd(truncateCellsEnd(item.label, rowLabelWidth), rowLabelWidth)}${" ".repeat(SELECT_COLUMN_GAP)}`,
+    description: truncateCellsEnd(description, rowDescWidth),
   };
 }
 
@@ -234,7 +251,7 @@ function SelectDialogBody(props: {
 }) {
   const colors = getColors();
   const bold = createTextAttributes({ bold: true });
-  const rowCount = () => Math.max(1, Math.min(SELECT_VISIBLE_ROWS, props.height - 1));
+  const rowCount = () => Math.max(1, Math.min(SELECT_MAX_VISIBLE_ROWS, props.height - 1));
   const startIndex = () => centeredWindowStart(props.dialog.selectedIndex, props.dialog.items.length, rowCount());
   const visibleItems = () => props.dialog.items.slice(startIndex(), startIndex() + rowCount());
   const rangeLabel = () => listRangeLabel(startIndex(), rowCount(), props.dialog.items.length);
