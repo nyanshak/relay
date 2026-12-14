@@ -238,12 +238,13 @@ function InputDialogBody(props: {
   readonly width: number;
 }) {
   const colors = getColors();
-  const display = () => inputDisplay(props.dialog.value, props.dialog.cursorOffset, props.dialog.placeholder);
+  const display = () =>
+    inputDisplay(props.dialog.value, props.dialog.cursorOffset, props.dialog.placeholder, Math.max(1, props.width - 4));
   return (
     <box flexDirection="column" width="100%" flexGrow={1}>
       <box height={1} />
       <box
-        height={1}
+        height={3}
         width="100%"
         borderStyle="single"
         border={["top", "bottom", "left", "right"] as never}
@@ -252,7 +253,7 @@ function InputDialogBody(props: {
         paddingRight={1}
       >
         <text fg={props.dialog.value.length > 0 ? colors.fg : colors.textMuted} wrapMode="none">
-          {truncateTextEnd(display(), Math.max(1, props.width - 4))}
+          {display()}
         </text>
       </box>
     </box>
@@ -310,10 +311,32 @@ function wrapText(text: string, width: number): string[] {
   return lines.length > 0 ? lines : [""];
 }
 
-function inputDisplay(value: string, cursorOffset: number, placeholder: string): string {
+function takeCells(text: string, budget: number, fromEnd = false): string {
+  const characters = Array.from(text);
+  if (fromEnd) characters.reverse();
+  const visible: string[] = [];
+  for (const character of characters) {
+    budget -= Bun.stringWidth(character);
+    if (budget < 0) break;
+    visible.push(character);
+  }
+  return (fromEnd ? visible.reverse() : visible).join("");
+}
+
+function inputDisplay(value: string, cursorOffset: number, placeholder: string, width: number): string {
   const cursor = Math.max(0, Math.min(value.length, cursorOffset));
-  if (value.length === 0) return `${CURSOR}${placeholder}`;
-  return `${value.slice(0, cursor)}${CURSOR}${value.slice(cursor)}`;
+  const before = value.slice(0, cursor);
+  const after = value.length ? value.slice(cursor) : placeholder;
+  const available = Math.max(0, width - Bun.stringWidth(CURSOR));
+  const beforeWidth = Bun.stringWidth(before);
+  const afterWidth = Bun.stringWidth(after);
+  if (beforeWidth + afterWidth <= available) return `${before}${CURSOR}${after}`;
+  // Reserve a few cells after the cursor while moving through a clipped input.
+  const leftBudget = Math.max(0, available - Math.min(afterWidth, Math.floor(available / 3)));
+  const left = beforeWidth <= leftBudget ? before : leftBudget > 0 ? `…${takeCells(before, leftBudget - 1, true)}` : "";
+  const rightBudget = available - Bun.stringWidth(left);
+  const right = afterWidth <= rightBudget ? after : rightBudget > 0 ? `${takeCells(after, rightBudget - 1)}…` : "";
+  return `${left}${CURSOR}${right}`;
 }
 
 function editorDisplayLines(value: string, cursorOffset: number, width: number, height: number): readonly string[] {

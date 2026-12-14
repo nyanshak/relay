@@ -97,7 +97,7 @@ export interface PluginRunnerOptions {
     availableModels(): readonly RelayPluginModelInfo[];
     availableThinkingLevels(): readonly string[];
     prompt(text: string, options?: RelayPluginAgentPromptOptions): Promise<void>;
-    cancel(): Promise<void>;
+    cancel(options?: { readonly waitForTurn?: boolean }): Promise<void>;
     restart(): Promise<void>;
     newSession(cwd?: string): Promise<void>;
     loadSession(sessionId: string, cwd?: string): Promise<void>;
@@ -122,6 +122,9 @@ export interface PluginRunnerOptions {
     clearPlugin(plugin: RelayPluginInfo): void;
   };
   readonly dialogs?: {
+    dialogTextTarget?(
+      plugin: RelayPluginInfo,
+    ): { readonly id: number; readonly signal: AbortSignal; insert(text: string): boolean } | null | undefined;
     confirm(
       plugin: RelayPluginInfo,
       title: string,

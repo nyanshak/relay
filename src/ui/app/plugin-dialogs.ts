@@ -82,7 +82,10 @@ type RequestMeta<T> = {
 
 type PluginDialogRequest =
   | (PluginDialogConfirmState & RequestMeta<boolean>)
-  | (PluginDialogSelectState & RequestMeta<string | undefined>)
+  | (PluginDialogSelectState &
+      RequestMeta<string | undefined> & {
+        readonly onHighlight?: RelayPluginSelectDialogOptions["onHighlight"];
+      })
   | (PluginDialogInputState & RequestMeta<string | undefined>)
   | (PluginDialogEditorState & RequestMeta<string | undefined>);
 
@@ -91,6 +94,9 @@ export interface PluginDialogController {
   active(): boolean;
   handleKey(event: PluginDialogKeyboardEvent): boolean;
   cancelActive(): void;
+  dialogTextTarget(
+    plugin: RelayPluginInfo,
+  ): { readonly id: number; readonly signal: AbortSignal; insert(text: string): boolean } | undefined;
   clearPlugin(plugin: RelayPluginInfo): void;
   confirm(
     plugin: RelayPluginInfo,
@@ -122,6 +128,8 @@ export function createPluginDialogController(): PluginDialogController {
   const [activeRequest, setActiveRequest] = createSignal<PluginDialogRequest | null>(null);
   const queue: PluginDialogRequest[] = [];
   let nextId = 1;
+  let focus = new AbortController();
+  let cleanupHighlight: (() => void) | undefined;
 
   function current(): PluginDialogState | null {
     return activeRequest();
@@ -151,17 +159,36 @@ export function createPluginDialogController(): PluginDialogController {
     activateRequest(request);
   }
 
+  function clearHighlight(): void {
+    const cleanup = cleanupHighlight;
+    cleanupHighlight = undefined;
+    cleanup?.();
+  }
+
+  function notifyHighlight(request: PluginDialogRequest): void {
+    if (activeRequest() !== request) return;
+    clearHighlight();
+    if (request.kind !== "select" || activeRequest() !== request) return;
+    const item = request.items[request.selectedIndex];
+    const cleanup = item && request.onHighlight?.(item.value);
+    if (!cleanup) return;
+    if (activeRequest() === request) cleanupHighlight = cleanup;
+    else cleanup();
+  }
+
   function activateRequest(request: PluginDialogRequest): void {
+    focus = new AbortController();
     if (request.timeoutMs !== undefined) {
-      const expiresAt = Date.now() + request.timeoutMs;
-      const withExpiry = { ...request, expiresAt } as PluginDialogRequest;
+      const withExpiry = { ...request, expiresAt: Date.now() + request.timeoutMs } as PluginDialogRequest;
       const handle = setTimeout(() => finishById(withExpiry.id, "timeout"), request.timeoutMs);
       unrefTimer(handle);
       withExpiry.timeoutHandle = handle;
       setActiveRequest(withExpiry);
+      notifyHighlight(withExpiry);
       return;
     }
     setActiveRequest(request);
+    notifyHighlight(request);
   }
 
   function activateNext(): void {
@@ -195,9 +222,11 @@ export function createPluginDialogController(): PluginDialogController {
     const request = activeRequest();
     if (!request) return;
     cleanupRequest(request);
+    focus.abort();
     setActiveRequest(null);
+    clearHighlight();
     resolveRequest(request, result);
-    activateNext();
+    if (!activeRequest()) activateNext();
   }
 
   function updateActiveRequest(update: (request: PluginDialogRequest) => PluginDialogRequest): void {
@@ -247,6 +276,7 @@ export function createPluginDialogController(): PluginDialogController {
         title,
         items,
         selectedIndex: 0,
+        onHighlight: dialogOptions?.onHighlight,
         timeoutMs: normalizedTimeout(dialogOptions?.timeoutMs),
         resolve,
         timeoutResult: undefined,
@@ -311,14 +341,34 @@ export function createPluginDialogController(): PluginDialogController {
   }
 
   function clearPlugin(plugin: RelayPluginInfo): void {
-    let request = activeRequest();
-    while (request?.plugin.id === plugin.id) {
-      finishActiveWithResult(request.cancelResult);
-      request = activeRequest();
-    }
     for (const queued of [...queue]) {
       if (queued.plugin.id === plugin.id) finishById(queued.id, "cancel");
     }
+    const request = activeRequest();
+    if (request?.plugin.id === plugin.id) finishActiveWithResult(request.cancelResult);
+  }
+
+  function dialogTextTarget(plugin: RelayPluginInfo) {
+    const initial = activeRequest();
+    if (!initial || initial.plugin.id !== plugin.id || (initial.kind !== "input" && initial.kind !== "editor")) return;
+    const { id } = initial;
+    return {
+      id,
+      signal: focus.signal,
+      insert(text: string) {
+        const current = activeRequest();
+        if (!current || current.id !== id || (current.kind !== "input" && current.kind !== "editor")) return false;
+        const words = text.replace(/\p{Cc}+/gu, " ").trim();
+        if (!words) return false;
+        const before = current.value.slice(0, current.cursorOffset);
+        const after = current.value.slice(current.cursorOffset);
+        const left = /\S$/u.test(before) ? " " : "";
+        const right = /^[\p{L}\p{N}]/u.test(after) ? " " : "";
+        const inserted = insertTextAt(current.value, current.cursorOffset, `${left}${words}${right}`);
+        updateActiveRequest((request) => ({ ...request, value: inserted.text, cursorOffset: inserted.cursorOffset }));
+        return true;
+      },
+    };
   }
 
   function handleKey(event: PluginDialogKeyboardEvent): boolean {
@@ -395,14 +445,17 @@ export function createPluginDialogController(): PluginDialogController {
   }
 
   function updateSelectIndex(delta: number): void {
-    updateActiveRequest((active) => {
-      if (active.kind !== "select") return active;
-      return { ...active, selectedIndex: wrappedIndex(active.selectedIndex, delta, active.items.length) };
-    });
+    const request = activeRequest();
+    if (request?.kind !== "select") return;
+    setSelectIndex(wrappedIndex(request.selectedIndex, delta, request.items.length));
   }
 
   function setSelectIndex(index: number): void {
-    updateActiveRequest((active) => (active.kind === "select" ? { ...active, selectedIndex: index } : active));
+    const request = activeRequest();
+    if (request?.kind !== "select" || request.selectedIndex === index) return;
+    const updated = { ...request, selectedIndex: index };
+    setActiveRequest(updated);
+    notifyHighlight(updated);
   }
 
   function handleInputKey(request: PluginDialogInputState, event: PluginDialogKeyboardEvent): void {
@@ -449,6 +502,7 @@ export function createPluginDialogController(): PluginDialogController {
     active,
     handleKey,
     cancelActive,
+    dialogTextTarget,
     clearPlugin,
     confirm,
     select,

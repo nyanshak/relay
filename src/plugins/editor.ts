@@ -14,6 +14,7 @@ export interface RegisteredRelayAutocompleteProvider {
 export interface RelayPluginEditorState {
   readonly options: Partial<RelayEditorOptions>;
   readonly theme: Partial<RelayEditorTheme>;
+  readonly previews: readonly string[];
   readonly autocompleteProviders: readonly RelayAutocompleteProvider[];
 }
 
@@ -38,6 +39,7 @@ function normalizeEditorTheme(theme: Partial<RelayEditorTheme>): Partial<RelayEd
 
 export class RelayPluginEditorRegistry {
   private readonly optionEntries = new Map<string, Partial<RelayEditorOptions>>();
+  private readonly previews = new Map<string, string>();
   private readonly themeEntries = new Map<string, Partial<RelayEditorTheme>>();
   private readonly providers = new Map<string, RegisteredRelayAutocompleteProvider>();
   private order = 0;
@@ -64,8 +66,16 @@ export class RelayPluginEditorRegistry {
     return [...this.providers.values()];
   }
 
+  setPreview(plugin: RelayPluginInfo, text: string | undefined): boolean {
+    if (!text) return this.previews.delete(plugin.id);
+    if (this.previews.get(plugin.id) === text) return false;
+    this.previews.set(plugin.id, text);
+    return true;
+  }
+
   state(): RelayPluginEditorState {
     return {
+      previews: [...this.previews.values()],
       options: Object.assign({}, ...this.optionEntries.values()) as Partial<RelayEditorOptions>,
       theme: Object.assign({}, ...this.themeEntries.values()) as Partial<RelayEditorTheme>,
       autocompleteProviders: [...this.providers.values()].map((entry) => entry.provider),
@@ -73,6 +83,7 @@ export class RelayPluginEditorRegistry {
   }
 
   clearPlugin(pluginId: string): void {
+    this.previews.delete(pluginId);
     for (const key of [...this.optionEntries.keys()])
       if (key.startsWith(`${pluginId}:`)) this.optionEntries.delete(key);
     for (const key of [...this.themeEntries.keys()]) if (key.startsWith(`${pluginId}:`)) this.themeEntries.delete(key);
@@ -80,6 +91,7 @@ export class RelayPluginEditorRegistry {
   }
 
   clear(): void {
+    this.previews.clear();
     this.optionEntries.clear();
     this.themeEntries.clear();
     this.providers.clear();

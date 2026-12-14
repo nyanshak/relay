@@ -878,7 +878,10 @@ export interface RelayPluginConfirmDialogOptions extends RelayPluginDialogOption
   readonly cancelLabel?: string;
 }
 
-export type RelayPluginSelectDialogOptions = RelayPluginDialogOptions;
+export interface RelayPluginSelectDialogOptions extends RelayPluginDialogOptions {
+  /** Called for the initial highlight and when it moves. An optional cleanup runs when the highlight changes or the dialog closes. Cleanup must not require a live plugin runtime. */
+  readonly onHighlight?: (value: string) => void | (() => void);
+}
 
 export interface RelayPluginInputDialogOptions extends RelayPluginDialogOptions {
   readonly defaultValue?: string;
@@ -918,6 +921,11 @@ export interface RelayPluginUiApi {
     options: readonly RelayPluginSelectOption[],
     dialogOptions?: RelayPluginSelectDialogOptions,
   ): Promise<string | undefined>;
+  /** Focused text dialog for this plugin; null if another UI owns input, undefined for the composer or unsupported hosts. */
+  dialogTextTarget():
+    | { readonly id: number; readonly signal: AbortSignal; insert(text: string): boolean }
+    | null
+    | undefined;
   input(title: string, placeholder?: string, options?: RelayPluginInputDialogOptions): Promise<string | undefined>;
   editor(title: string, prefill?: string, options?: RelayPluginEditorDialogOptions): Promise<string | undefined>;
   addTip(text: string, options?: RelayPluginTipOptions): Disposable;
@@ -939,6 +947,8 @@ export interface RelayPluginEditorApi {
   configure(options: Partial<RelayEditorOptions>): Disposable;
   setTheme(options: Partial<RelayEditorTheme>): Disposable;
   addAutocompleteProvider(provider: RelayAutocompleteProvider): Disposable;
+  /** Show temporary text inside the composer without changing its draft or submit value. */
+  setPreview(text: string | undefined): void;
   getText(): string;
   setText(text: string): void;
   insertText(text: string): void;
@@ -986,6 +996,16 @@ export interface RelayPluginAgentPromptDisplay {
 }
 
 export interface RelayPluginAgentPromptOptions {
+  /** Reject instead of queuing when the target cannot dispatch immediately. */
+  readonly queueIfBusy?: boolean;
+  /** If dispatched immediately, wait for its underlying request to settle, even after cancellation. */
+  readonly waitForTurn?: boolean;
+  /** Runs immediately before sending this prompt to ACP, after any text transformations. */
+  readonly onDispatch?: () => void;
+  /** Context sent as hidden reminder blocks for this submission only. */
+  readonly systemReminders?: readonly string[];
+  /** Stops admission if aborted before the prompt begins. Does not cancel a running turn. */
+  readonly signal?: AbortSignal;
   readonly display?: RelayPluginAgentPromptDisplay;
   readonly targetThreadId?: string;
 }
@@ -1201,7 +1221,8 @@ export interface RelayPluginAgentApi {
   availableModels(): readonly RelayPluginModelInfo[];
   availableThinkingLevels(): readonly string[];
   prompt(text: string, options?: RelayPluginAgentPromptOptions): Promise<void>;
-  cancel(): Promise<void>;
+  /** Set waitForTurn to wait for the cancelled ACP request before submitting a replacement turn. */
+  cancel(options?: { readonly waitForTurn?: boolean }): Promise<void>;
   restart(): Promise<void>;
   newSession(cwd?: string): Promise<void>;
   loadSession(sessionId: string, cwd?: string): Promise<void>;

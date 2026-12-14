@@ -74,6 +74,11 @@ type App = ReturnType<typeof useApp>;
 export type PromptSubmissionOptions = {
   promptDispatchReservation?: PromptDispatchReservation;
   targetThreadId?: string;
+  queueIfBusy?: boolean;
+  waitForTurn?: boolean;
+  onDispatch?: () => void;
+  systemReminders?: readonly string[];
+  signal?: AbortSignal;
   drainQueueOnCompletion?: boolean;
   includePendingBashContext?: boolean;
   drainQueueIncludePendingBashContext?: boolean;
@@ -82,7 +87,7 @@ export type PromptSubmissionOptions = {
   localEchoSkillInvocation?: UserSkillInvocationEcho;
 };
 
-export type AcpInterruptMode = "fire-and-forget" | "await-cancel";
+export type AcpInterruptMode = "fire-and-forget" | "await-cancel" | "await-turn";
 
 export interface SubmitControllerDeps {
   queuePrompt: (
@@ -117,6 +122,21 @@ export interface SubmitController {
     options?: PromptSubmissionOptions,
   ) => Promise<void>;
   interruptAcpPrompt: (app: App, mode: AcpInterruptMode) => Promise<boolean>;
+}
+
+let nextPromptRunId = 0;
+
+async function waitForPromptAdmission<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  const aborted = Promise.withResolvers<never>();
+  const abort = () => aborted.reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  try {
+    return await Promise.race([pending, aborted.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 export function createSubmitController(deps: SubmitControllerDeps): SubmitController {
@@ -263,6 +283,9 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
     return [...(text.length > 0 ? ([{ type: "text", text }] satisfies MessageContentItem[]) : []), ...reminderItems];
   }
 
+  const settlementGuardedRuns = new Map<string, number>();
+  const promptSettlements = new Map<number, { done: Promise<void>; admission?: AbortController }>();
+
   function markAcpPromptInterrupted(app: App): void {
     if (!app.state.running) return;
     const thread = currentThread(app);
@@ -283,8 +306,8 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
       if (thread) {
         const runId = store.threadPromptRunIds.get(thread.id) ?? 0;
         if (runId > 0) store.suppressedThreadPromptRunIds.set(thread.id, runId);
-        store.threadPromptRunIds.set(thread.id, runId + 1);
-        releaseCurrentPromptDispatch(thread.id);
+        store.threadPromptRunIds.set(thread.id, ++nextPromptRunId);
+        if (settlementGuardedRuns.get(thread.id) !== runId) releaseCurrentPromptDispatch(thread.id);
         if (thread.parentThreadId) {
           updateThread(app, thread.id, {
             childTaskStatus: "interrupted",
@@ -319,15 +342,43 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
   }
 
   async function interruptAcpPrompt(app: App, mode: AcpInterruptMode): Promise<boolean> {
-    const client = store.acpClient;
-    if (!client || !app.state.running) return false;
-    const cancelSettled = client.cancel();
+    const thread = currentThread(app);
+    const threadId = thread?.id;
+    const client = threadId ? threadClient(threadId) : null;
+    if (!threadId || !client) return false;
+    if (!app.state.running) {
+      const guarded = settlementGuardedRuns.get(threadId);
+      const interrupted = store.suppressedThreadPromptRunIds.get(threadId);
+      if (mode !== "await-turn" || guarded === undefined || guarded !== interrupted) return false;
+      await promptSettlements.get(guarded)?.done;
+      return true;
+    }
+    const sessionId = client.sessionId;
+    const runId = store.threadPromptRunIds.get(threadId);
+    const settlement = runId === undefined ? undefined : promptSettlements.get(runId);
+    if (mode === "await-turn" && runId !== undefined && settlement) settlementGuardedRuns.set(threadId, runId);
+    if (mode === "await-turn") {
+      const preparation = settlement?.admission;
+      markAcpPromptInterrupted(app);
+      if (preparation) preparation.abort();
+      else void client.cancel(sessionId ?? undefined).catch(() => undefined);
+      await settlement?.done;
+      return true;
+    }
+    const cancelSettled = client.cancel(sessionId ?? undefined);
     if (mode === "await-cancel") {
       try {
         await cancelSettled;
       } catch {
         return false;
       }
+      if (
+        threadClient(threadId) !== client ||
+        client.sessionId !== sessionId ||
+        app.state.activeThreadId !== threadId ||
+        store.threadPromptRunIds.get(threadId) !== runId
+      )
+        return false;
       markAcpPromptInterrupted(app);
       return true;
     }
@@ -342,6 +393,7 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
     queuePlacement: "in-place" | "end" = "in-place",
     options: PromptSubmissionOptions = {},
   ): Promise<void> {
+    options.signal?.throwIfAborted();
     const targetThreadId = options.targetThreadId;
     const thread = targetThreadId
       ? app.state.threads.find((item) => item.id === targetThreadId && !item.archived)
@@ -353,6 +405,7 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
       placement: "in-place" | "end",
       reason?: "queued" | "startup" | "active-turn-input-rejected" | "active-turn-input-error",
     ): Promise<void> => {
+      if (options.queueIfBusy === false) return Promise.reject(new Error("Thread is busy; prompt was not queued."));
       const result =
         thread && thread.id !== app.state.activeThreadId ? admitPromptToThreadQueue(promptInput, app, thread.id) : null;
       const accepted = result ? result.accepted : queuePrompt(promptInput, app, placement, reason);
@@ -402,13 +455,25 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
       releasePromptDispatch(thread.id, dispatchReservation);
     };
 
+    const drainAfterAdmissionAbort = () => {
+      if (options.signal?.aborted) drainReadyPromptQueue(app, thread.id);
+    };
     const source = options.source ?? "user";
     let intercepted: { text: string; handled: boolean };
     try {
-      intercepted = await (store.pluginRunner?.beforeSubmit(text, source) ?? Promise.resolve({ text, handled: false }));
+      intercepted = await waitForPromptAdmission(
+        store.pluginRunner?.beforeSubmit(text, source) ?? Promise.resolve({ text, handled: false }),
+        options.signal,
+      );
     } catch (err) {
       releaseDispatch();
+      drainAfterAdmissionAbort();
       throw err; // effect-shape-allow: preserve existing async prompt interception failure behavior.
+    }
+    if (options.signal?.aborted) {
+      releaseDispatch();
+      drainAfterAdmissionAbort();
+      options.signal.throwIfAborted();
     }
     if (intercepted.handled) {
       releaseDispatch();
@@ -440,30 +505,50 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
     let promptClient = threadClient(thread.id);
     if (!promptClient || !thread.sessionId) {
       try {
-        promptClient = (await ensureThreadSession(app, thread)).client;
+        const startup = ensureThreadSession(app, thread);
+        try {
+          promptClient = (await waitForPromptAdmission(startup, options.signal)).client;
+        } catch (err) {
+          if (options.signal?.aborted) {
+            // Startup is shared. Let it finish before resuming any queued prompts.
+            void startup.then(drainAfterAdmissionAbort, drainAfterAdmissionAbort);
+          }
+          throw err; // effect-shape-allow: startup errors are reported below unless admission was aborted.
+        }
       } catch (err) {
         releaseDispatch();
+        options.signal?.throwIfAborted();
         showToast(`Failed to start ACP session: ${err}`, "error", 6000);
         return;
       }
     }
 
+    if (options.signal?.aborted) {
+      releaseDispatch();
+      drainAfterAdmissionAbort();
+      options.signal.throwIfAborted();
+    }
     if (promptClient) {
       const adapter = threadUiAdapter(app, thread.id);
       let localEchoBlockId: string | null = null;
-      if (localEchoSkillInvocation) {
-        localEchoBlockId = nextBlockId();
-        adapter.addBlock({
-          type: "user",
-          id: localEchoBlockId,
-          content: text,
-          origin: "local",
-          skillInvocation: localEchoSkillInvocation,
-        });
-      } else if (options.suppressLocalEcho !== true) {
-        localEchoBlockId = nextBlockId();
-        adapter.addBlock({ type: "user", id: localEchoBlockId, content: text, origin: "local" });
-      }
+      const echo = () => {
+        if (localEchoSkillInvocation) {
+          localEchoBlockId = nextBlockId();
+          adapter.addBlock({
+            type: "user",
+            id: localEchoBlockId,
+            content: text,
+            origin: "local",
+            skillInvocation: localEchoSkillInvocation,
+          });
+        } else if (options.suppressLocalEcho !== true) {
+          localEchoBlockId = nextBlockId();
+          adapter.addBlock({ type: "user", id: localEchoBlockId, content: text, origin: "local" });
+        }
+      };
+      // Cancellable plugin admission can stop while awaiting reminders; only echo it once dispatched.
+      const deferEcho = options.signal !== undefined && options.onDispatch !== undefined;
+      if (!deferEcho) echo();
       syncThreadStatus(app, thread.id, "running", { touch: true });
       if (thread.parentThreadId) {
         updateThread(app, thread.id, {
@@ -489,7 +574,7 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
       store.cancelRequested = false;
       store.historyLoadedSessionIdsByThread.delete(thread.id);
       store.suppressedThreadPromptRunIds.delete(thread.id);
-      const promptRunId = (store.threadPromptRunIds.get(thread.id) ?? 0) + 1;
+      const promptRunId = ++nextPromptRunId;
       store.threadPromptRunIds.set(thread.id, promptRunId);
       const turnCtx = pluginEventContext(thread, promptClient);
       emitPluginEvent({ type: "turn:start", ...turnCtx, text, source });
@@ -501,11 +586,27 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
         return true;
       };
 
+      const settled = Promise.withResolvers<void>();
+      const admission = new AbortController();
+      const settlement: { done: Promise<void>; admission?: AbortController } = { done: settled.promise, admission };
+      promptSettlements.set(promptRunId, settlement);
+      const admissionSignal = options.signal ? AbortSignal.any([options.signal, admission.signal]) : admission.signal; // effect-shape-allow: cancel local reminder preparation without waiting on ACP.
+      if (options.waitForTurn) settlementGuardedRuns.set(thread.id, promptRunId);
+      let stoppedBeforeDispatch = false;
       runAcpPromptTurn({
         prompt: async () => {
           const reminderContext = { ...turnCtx, text, source };
-          const pluginSystemReminders = await (store.pluginRunner?.systemReminders(reminderContext) ??
-            Promise.resolve([]));
+          let pluginSystemReminders: string[];
+          try {
+            pluginSystemReminders = await waitForPromptAdmission(
+              store.pluginRunner?.systemReminders(reminderContext) ?? Promise.resolve([]),
+              admissionSignal,
+            );
+          } catch (err) {
+            if (!admissionSignal.aborted) throw err; // effect-shape-allow: preserve reminder hook failures.
+            stoppedBeforeDispatch = true;
+            return { stopReason: "cancelled" };
+          }
           const liveSessionReminder =
             !thread.parentThreadId && source !== "plugin" && parseLiveSessionMessage(text) === null
               ? childSessionCollaborationReminder({
@@ -518,14 +619,26 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
           const inboxEvents = pendingLiveSessionInboxEvents(thread);
           const inboxReminder = liveSessionInboxReminder(inboxEvents);
           const systemReminders = [
+            ...(options.systemReminders ?? []),
             ...pluginSystemReminders,
             ...(liveSessionReminder ? [liveSessionReminder] : []),
             ...(inboxReminder ? [inboxReminder] : []),
           ];
+          if (admissionSignal.aborted || !isPromptCurrent()) {
+            stoppedBeforeDispatch = true;
+            return { stopReason: "cancelled" };
+          }
+          options.onDispatch?.();
+          if (admissionSignal.aborted || !isPromptCurrent()) {
+            stoppedBeforeDispatch = true;
+            return { stopReason: "cancelled" };
+          }
+          if (deferEcho) echo();
           const localEchoContentItems = localEchoContentItemsWithSystemReminders(text, systemReminders);
           if (localEchoBlockId && !localEchoSkillInvocation && localEchoContentItems) {
             adapter.updateBlock(localEchoBlockId, { contentItems: localEchoContentItems });
           }
+          settlement.admission = undefined;
           const admittedPrompt = promptClient.prompt(withPromptInputSystemReminders(composedInput, systemReminders));
           if (inboxEvents.length > 0) {
             const deliveredIds = new Set(inboxEvents.map((event) => event.id));
@@ -546,8 +659,12 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
           const beforeBlocks = snapshotPluginBlocks(adapter.state.blocks);
           finalizeAcpPrompt(adapter, response);
           emitPluginBlockTransitionEvents(beforeBlocks, adapter, pluginEventContext(thread, promptClient, response));
-          emitPluginEvent({ type: "prompt:complete", ...completeCtx });
-          emitPluginEvent({ type: "turn:end", ...completeCtx, outcome: "complete" });
+          if (!stoppedBeforeDispatch) emitPluginEvent({ type: "prompt:complete", ...completeCtx });
+          emitPluginEvent({
+            type: "turn:end",
+            ...completeCtx,
+            outcome: stoppedBeforeDispatch ? "cancelled" : "complete",
+          });
           const notificationContext = threadNotificationContext(app, thread.id, {
             query: compactPreviewText(text, 200, false),
             response: compactPreviewText(lastAssistantResponseText(adapter.state.blocks), 200, false),
@@ -555,7 +672,8 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
           syncThreadStatus(app, thread.id, "paused");
           if (!thread.parentThreadId) store.liveSessionContinuationThreads.delete(thread.id);
           if (thread.parentThreadId) {
-            const interrupted = thread.id === app.state.activeThreadId && store.cancelRequested;
+            const interrupted =
+              stoppedBeforeDispatch || (thread.id === app.state.activeThreadId && store.cancelRequested);
             const childTaskStatus = interrupted ? "interrupted" : "done";
             const childResult = lastAssistantResponseText(adapter.state.blocks);
             updateThread(app, thread.id, {
@@ -586,7 +704,7 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
             drainQueueOnCompletion: options.drainQueueOnCompletion,
           });
 
-          if (completionDecision.shouldNotifyCompletion) {
+          if (!stoppedBeforeDispatch && completionDecision.shouldNotifyCompletion) {
             notify("completion", notificationContext);
           }
           if (completionDecision.shouldDrainQueue) {
@@ -634,7 +752,10 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
           }
         },
         onSettled: () => {
+          if (settlementGuardedRuns.get(thread.id) === promptRunId) settlementGuardedRuns.delete(thread.id);
+          promptSettlements.delete(promptRunId);
           releaseDispatch();
+          settled.resolve();
           if ((store.threadPromptRunIds.get(thread.id) ?? 0) === promptRunId) {
             store.threadPromptRunIds.delete(thread.id);
           }
@@ -643,6 +764,7 @@ export function createSubmitController(deps: SubmitControllerDeps): SubmitContro
           }
         },
       });
+      if (options.waitForTurn) await settled.promise;
       return;
     }
 

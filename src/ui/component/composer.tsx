@@ -58,6 +58,33 @@ const RELAY_PROMPT_CURSOR_PATCH = Symbol("relayPromptCursorPatch");
 const RELAY_PROMPT_CURSOR_COLOR_MODE = Symbol("relayPromptCursorColorMode");
 const TERMINAL_OWNED_CURSOR_COLOR_MODE = "terminal";
 
+function lastPreviewRows(text: string, width: number): string {
+  const rows: string[] = [];
+  let row = "";
+  let used = 0;
+  const wrap = () => {
+    rows.push(row.trimEnd());
+    row = "";
+    used = 0;
+  };
+  for (const token of text.match(/\n|[^\S\n]+|\S+/gu) ?? []) {
+    if (token === "\n") {
+      wrap();
+      continue;
+    }
+    if (used && used + Bun.stringWidth(token) > width) wrap();
+    if (!used && !token.trim()) continue;
+    for (const char of token) {
+      const columns = Bun.stringWidth(char);
+      if (used && used + columns > width) wrap();
+      row += char;
+      used += columns;
+    }
+  }
+  rows.push(row);
+  return rows.slice(-3).join("\n");
+}
+
 function isUserMessageBlock(block: ChatBlock): boolean {
   return block.type === "user";
 }
@@ -780,6 +807,28 @@ export function Composer(props: ComposerProps) {
   if (props.variant !== "composer-placeholder") props.setCompletedTextSubmitter?.(submitText);
 
   const ComposerInput = () => (
+    <box width="100%" flexDirection="column" flexGrow={1} flexShrink={1}>
+      <Show
+        when={
+          props.variant !== "queue-inline" && props.variant !== "composer-placeholder"
+            ? pluginEditorState()?.previews.join("\n")
+            : undefined
+        }
+      >
+        {(preview) => (
+          <text fg={layers.onUserPanelDim} wrapMode="none" maxHeight={3}>
+            {lastPreviewRows(
+              preview(),
+              Math.max(1, dims().width - 2 * (pluginEditorState()?.options.paddingX ?? paddingX()) - 2),
+            )}
+          </text>
+        )}
+      </Show>
+      <ComposerTextareaRow />
+    </box>
+  );
+
+  const ComposerTextareaRow = () => (
     <box width="100%" flexDirection="row" flexGrow={1} flexShrink={1}>
       <Show when={props.variant !== "queue-inline"}>
         <box width={promptMarkerText().length} flexShrink={0}>

@@ -389,6 +389,67 @@ describe("ChatRoute interaction panels", () => {
   });
 });
 
+test("repaints replacement widgets above the editor without unrelated state changes", async () => {
+  const contextValue = createAppStateValue(process.cwd());
+  const [revision, setRevision] = createSignal(0);
+  const runner = new PluginRunner({
+    cwd: process.cwd(),
+    invalidateWidget: (placement) => {
+      if (placement === "aboveEditor") setRevision((value) => value + 1);
+    },
+  });
+  const plugin = { id: "test:progress", name: "Progress", path: "/progress.ts" };
+  expect(
+    await runner.register({
+      info: plugin,
+      factory(relay) {
+        relay.commands.register("test-progress", {
+          description: "Display progress",
+          run(text) {
+            relay.ui.setWidget("progress", text ? { placement: "aboveEditor", render: () => [{ text }] } : undefined);
+          },
+        });
+      },
+    }),
+  ).toBe(true);
+  const app = await testRender(
+    () => (
+      <ChatRoute
+        {...chatRouteProps(contextValue)}
+        welcomeDismissed={() => true}
+        pluginRunner={() => runner}
+        pluginWidgetRevision={revision}
+      />
+    ),
+    { width: WIDTH, height: HEIGHT, targetFps: 30 },
+  );
+  const command = runner.commands.find("test-progress")!.command;
+  const ctx = {
+    cwd: process.cwd(),
+    threadId: null,
+    sessionId: null,
+    running: false,
+    userMessageCount: 0,
+    waitForIdle: async () => {},
+    toast: noOp,
+  };
+  try {
+    await command.run("Downloading 0%", ctx);
+    await settleRouteRender(app);
+    expect(app.captureCharFrame()).toContain("Downloading 0%");
+    await command.run("Downloading 42%", ctx);
+    await settleRouteRender(app);
+    expect(app.captureCharFrame()).toContain("Downloading 42%");
+    expect(app.captureCharFrame()).not.toContain("Downloading 0%");
+    await command.run("", ctx);
+    await settleRouteRender(app);
+    expect(app.captureCharFrame()).not.toContain("Downloading 42%");
+  } finally {
+    app.renderer.destroy();
+    runner.dispose();
+  }
+});
+
 describe("ChatRoute editor header widgets", () => {
   test("renders plugin panels full width with one empty line above", async () => {
     const contextValue = createAppStateValue(process.cwd());

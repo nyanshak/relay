@@ -71,7 +71,7 @@ export interface RelayPluginApiOptions {
     availableModels(): readonly RelayPluginModelInfo[];
     availableThinkingLevels(): readonly string[];
     prompt(text: string, options?: RelayPluginAgentPromptOptions): Promise<void>;
-    cancel(): Promise<void>;
+    cancel(options?: { readonly waitForTurn?: boolean }): Promise<void>;
     restart(): Promise<void>;
     newSession(cwd?: string): Promise<void>;
     loadSession(sessionId: string, cwd?: string): Promise<void>;
@@ -95,6 +95,9 @@ export interface RelayPluginApiOptions {
     open(plugin: RelayPluginInfo, options: RelayDiffOverlayOptions): Disposable;
   };
   readonly dialogHost?: {
+    dialogTextTarget?(
+      plugin: RelayPluginInfo,
+    ): { readonly id: number; readonly signal: AbortSignal; insert(text: string): boolean } | null | undefined;
     confirm(
       plugin: RelayPluginInfo,
       title: string,
@@ -337,8 +340,31 @@ export function createRelayPluginApi(options: RelayPluginApiOptions): RelayPlugi
         );
       },
       select(title, selectOptions, dialogOptions): Promise<string | undefined> {
+        const onHighlight = dialogOptions?.onHighlight;
+        const guardedOptions: RelayPluginSelectDialogOptions | undefined = onHighlight
+          ? {
+              ...dialogOptions,
+              onHighlight(value) {
+                try {
+                  const cleanup = onHighlight(value);
+                  if (typeof cleanup !== "function") return;
+                  const reportCleanupError = (error: unknown) =>
+                    options.runner.recordError(options.plugin, "Plugin select highlight cleanup failed", error);
+                  return () => {
+                    try {
+                      void Promise.resolve(cleanup()).catch(reportCleanupError);
+                    } catch (error) {
+                      reportCleanupError(error);
+                    }
+                  };
+                } catch (error) {
+                  options.runner.recordError(options.plugin, "Plugin select highlight failed", error);
+                }
+              },
+            }
+          : dialogOptions;
         return runPluginDialog(options, undefined, () =>
-          options.dialogHost?.select(options.plugin, title, selectOptions, dialogOptions),
+          options.dialogHost?.select(options.plugin, title, selectOptions, guardedOptions),
         );
       },
       input(title, placeholder, dialogOptions): Promise<string | undefined> {
@@ -346,6 +372,7 @@ export function createRelayPluginApi(options: RelayPluginApiOptions): RelayPlugi
           options.dialogHost?.input(options.plugin, title, placeholder, dialogOptions),
         );
       },
+      dialogTextTarget: () => options.dialogHost?.dialogTextTarget?.(options.plugin),
       editor(title, prefill, dialogOptions): Promise<string | undefined> {
         return runPluginDialog(options, undefined, () =>
           options.dialogHost?.editor(options.plugin, title, prefill, dialogOptions),
@@ -424,6 +451,9 @@ export function createRelayPluginApi(options: RelayPluginApiOptions): RelayPlugi
         const disposable = options.runner.editor.addAutocompleteProvider(options.plugin, provider);
         options.invalidate();
         return disposable;
+      },
+      setPreview(text) {
+        if (options.runner.editor.setPreview(options.plugin, text)) options.invalidate();
       },
       getText: () => options.editorHost?.getText() ?? "",
       setText: (text) => options.editorHost?.setText(text),
@@ -523,7 +553,7 @@ export function createRelayPluginApi(options: RelayPluginApiOptions): RelayPlugi
       availableModels: () => options.agentHost?.availableModels() ?? [],
       availableThinkingLevels: () => options.agentHost?.availableThinkingLevels() ?? [],
       prompt: (text, promptOptions) => options.agentHost?.prompt(text, promptOptions) ?? Promise.resolve(),
-      cancel: () => options.agentHost?.cancel() ?? Promise.resolve(),
+      cancel: (cancelOptions) => options.agentHost?.cancel(cancelOptions) ?? Promise.resolve(),
       restart: () => options.agentHost?.restart() ?? Promise.resolve(),
       newSession: (cwd) => options.agentHost?.newSession(cwd) ?? Promise.resolve(),
       loadSession: (sessionId, cwd) => options.agentHost?.loadSession(sessionId, cwd) ?? Promise.resolve(),

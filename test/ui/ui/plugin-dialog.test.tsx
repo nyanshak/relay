@@ -4,7 +4,7 @@ import { testRender } from "@opentui/solid";
 
 import { PluginDialogModal } from "../../../src/ui/component/plugin-dialog";
 import { getColors } from "../../../src/ui/context/theme";
-import type { PluginDialogState } from "../../../src/ui/app/plugin-dialogs";
+import { createPluginDialogController, type PluginDialogState } from "../../../src/ui/app/plugin-dialogs";
 import type { RelayPluginInfo } from "../../../src/plugins";
 
 const plugin: RelayPluginInfo = { id: "plugin", name: "Dialog Plugin", path: "/plugin" };
@@ -98,6 +98,46 @@ describe("PluginDialogModal", () => {
       expect(app.captureCharFrame()).toContain("▌prod");
     } finally {
       app?.renderer.destroy();
+    }
+  });
+
+  test("keeps the caret and editable text visible when reopening a long custom tone", async () => {
+    const controller = createPluginDialogController();
+    const saved = `Start with a summary. ${"Keep the wording plain. ".repeat(6)}End with a question.`;
+    const result = controller.input(plugin, "Describe your reply tone", "", { defaultValue: saved });
+    const key = (name: string, sequence = name) =>
+      controller.handleKey({
+        name,
+        sequence,
+        ctrl: false,
+        meta: false,
+        option: false,
+        alt: false,
+      });
+    const app = await testRender(
+      () => <PluginDialogModal dialog={controller.current} onCancel={controller.cancelActive} />,
+      {
+        width: 65,
+        height: 18,
+        targetFps: 30,
+      },
+    );
+    try {
+      await app.renderOnce();
+      expect(app.captureCharFrame()).toContain("End with a question.▌");
+      key("home");
+      await app.renderOnce();
+      expect(app.captureCharFrame()).toContain("▌Start with a summary.");
+      key("end");
+      key("backspace", "\b");
+      key("!", "!");
+      await app.renderOnce();
+      expect(app.captureCharFrame()).toContain("End with a question!▌");
+      key("return", "\r");
+      await expect(result).resolves.toBe(`${saved.slice(0, -1)}!`);
+    } finally {
+      controller.cancelActive();
+      app.renderer.destroy();
     }
   });
 });

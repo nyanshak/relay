@@ -700,6 +700,7 @@ describe("Prompt focus", () => {
         state: () => ({
           options: {},
           theme: { cursorColor: pluginCursorColor },
+          previews: [],
           autocompleteProviders: [],
         }),
         listAutocompleteProviders: () => [],

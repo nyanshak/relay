@@ -201,6 +201,93 @@ User-installed extensions live under `~/.config/relay/plugins/<plugin-name>/`. B
 
 Plugin settings are stored under `[plugin_settings.<source>_<plugin-name>]`.
 
+## Voice (macOS)
+
+Voice mode requires Apple Silicon and a native arm64 Relay process. Keep the bundled Voice plugin enabled and grant microphone access to your terminal when macOS asks. Install FFmpeg with AVFoundation support. Parakeet and Whisper require a recent `sherpa-onnx-offline` on `PATH` or the executable bundled with `/Applications/Rovo.app`; Relay does not read or modify Rovo’s model cache. MLX recognition models do not require Sherpa.
+
+| Command                                               | Action                                                                                                                                                             |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/voice models`                                       | Select an installed recognition model or choose **Download models**, **Add a local model**, or **Remove a model**. Selection takes effect on the next voice start. |
+| `/voice settings`                                     | Browse all voice settings from one menu. Use Back or Escape to return to the parent, and Done to close settings.                                                   |
+| `/voice noise`, `/voice noise on`, `/voice noise off` | Explain the filter or change whether it runs on the next activation. Off by default.                                                                               |
+| `/voice`, `/voice on`, `/voice off`, `/voice status`  | Toggle, enable, disable, or check voice and the configured noise setting.                                                                                          |
+
+While voice mode is active, Relay shows mic state, spoken replies, and both model names on one line above the prompt when the terminal is wide enough. `/voice status` also shows them, including a different recognition model queued for next start. Downloads still support multi-select and run up to two at once. Removing a model requires voice mode to be off; externally added models are unregistered without deleting their files. `/voice download`, `/voice add <directory>`, and `/voice remove` remain available as shortcuts.
+
+### Spoken replies on Apple Silicon
+
+Relay uses Qwen3-TTS through MLX Audio. Install [uv](https://docs.astral.sh/uv/) and make sure FFmpeg with AVFoundation support is on `PATH` for microphone capture. Playback uses macOS’s built-in `afplay` and follows the system output device:
+
+```sh
+uv tool install --with 'mlx-audio==0.6.7' mlx-lm
+```
+
+If `mlx-lm` is already installed without MLX Audio, add `--reinstall`. If required tools are missing, Relay shows a **Voice setup required** popup with a copy action; it stays open until dismissed. Relay uses Python from that tool environment; no HTTP server is needed. Checkpoints download from Hugging Face on first use and are cached locally. First-use downloads and model loading can delay speech. Relay keeps the synthesis checkpoint warm during an active voice session. Synthesis runs locally; transcript prompts still go to the configured ACP agent.
+
+| Command                             | Action                                                                                                                                                                       |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/voice synthesis [0.6b or 1.7b]`   | Switch between the smaller and larger 8-bit Qwen3-TTS checkpoints. Default: 0.6B.                                                                                            |
+| `/voice speaker [name or language]` | Pick a built-in voice by native language or choose a saved voice design. Pause on a voice to preview it. `/voice speaker default` selects Aiden.                             |
+| `/voice language`                   | Auto-detect or choose the language to synthesize. This is independent of the speaker’s native language.                                                                      |
+| `/voice speed [multiplier]`         | Choose a preset or enter a custom speed from 0.5× to 2×.                                                                                                                     |
+| `/voice delivery [description]`     | Guide 1.7B built-in voices, or edit, preview, and accept a new delivery reference for the selected custom voice. Enter `default` to clear built-in delivery.                 |
+| `/voice tone`                       | Guide the agent’s wording rather than the synthesized delivery.                                                                                                              |
+| `/voice design`                     | Open a draft with a style prompt, sample text, language, and Qwen generation settings. Each generated sample plays automatically; replay it before deciding whether to save. |
+| `/voice edit-speaker`               | Revise an existing custom voice. The current voice stays unchanged until you accept a generated draft.                                                                       |
+| `/voice forget-speaker`             | Delete a saved voice design and its reference audio after confirmation.                                                                                                      |
+
+Run `/voice test` with voice off to play a sample without using the microphone or contacting the agent. Relay shows checkpoint cache checks, first-use downloads, loading, generation, and playback in the status line. Playback failures remain in chat with the error details.
+
+Designed voices use the selected size of Qwen3-TTS **Base** to reproduce the saved reference, not CustomVoice. They may need a separate checkpoint download. For a saved voice, `/voice delivery` edits that voice’s design prompt and regenerates its reference. The original is unchanged until you accept a new draft. Qwen Base uses the saved audio and its text, not a runtime delivery prompt. For accented English, use an English sample and ask for the accent in the design prompt; do not set the language to the accent’s origin. Accent strength is not guaranteed. Compare **Replay reference audio** with **Test on a new sentence** before saving: the first plays the VoiceDesign sample as-is, the second tests how closely Base reproduces it. Relay automatically ignores microphone input during speaker previews.
+
+If a custom voice stays locked after an interrupted save, close all Relay instances before removing that voice’s empty `.publishing` directory under `voice/designed-speakers/` in the Relay config directory. Leave its `design.json` and audio files untouched.
+
+### Recognition and microphone
+
+Start with Parakeet v2 for English, Ultra for multilingual recognition, or 110M if disk or memory is limited. The catalog also includes Parakeet Unified and v3, plus Whisper Tiny, Base, Medium, and Large v3. Relay verifies checksums for downloads from Sherpa’s upstream releases and stores them under `~/.config/relay/voice/models/` (or `$XDG_CONFIG_HOME/relay/voice/models/`) using its own layout. Installation temporarily needs room for both the compressed archive and its extracted contents. To add your own, supply a directory containing Sherpa Parakeet’s encoder, decoder, joiner and `tokens.txt`, or Whisper’s `tiny.en`, `base.en`, `medium.en`, or `large-v3`-prefixed encoder, decoder and tokens. Relay prefers int8 graphs when both variants are present.
+
+Under `/voice models` → **Download models**, Relay also offers three local MLX recognition checkpoints on Apple Silicon. They use the same `uv`-installed MLX Audio runtime as Qwen speech synthesis, not Sherpa. Choose one with `/voice models`, then restart voice mode. Models run offline once downloaded. In the terminal prompt, **Nemotron Speech Streaming** and **Voxtral Realtime** display provisional text as you speak. Relay replaces it with the cleaned transcript at the end of the turn. By default, only that final text is sent to the agent. The preview doesn’t change your typed draft. Other recognizers, and dictation into settings fields, transcribe after a pause. If live decoding fails, Relay falls back to recognizing the completed clip.
+
+| Speech-to-text model                                                                                     | When to try it                                |
+| -------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| [Alibaba Qwen3-ASR 0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B)                                     | Compact multilingual option (~1.0 GB, 8-bit). |
+| [NVIDIA Nemotron Speech Streaming 0.6B](https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b) | Compact English-only option (~890 MB, 8-bit). |
+| [Mistral Voxtral Mini Realtime 4B](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602)       | Multilingual option (~3.2 GB, 4-bit).         |
+
+Default downloads are limited to 10 GB. The [Nemotron 3.5 Transcribe 30B-A4B 4-bit MLX export](https://huggingface.co/nativ-community/Nemotron-3.5-Transcribe-30B-A4B-EA-4bit) is about 19.3 GB and is not listed. You can register a complete local copy of this export with `/voice add <directory>`; it needs substantial free unified memory in addition to the synthesis model.
+
+Relay downloads pinned community MLX conversions and verifies the files before installation. Qwen and Voxtral are Apache-2.0; NVIDIA distributes the Nemotron weights under model-specific terms in their model cards. Relay keeps the streaming recognition checkpoint loaded during voice mode. Other MLX recognition models load for each completed utterance, so larger checkpoints can take longer to respond.
+
+### Transcript processing
+
+Open `/voice transcript` (or **Transcript processing** in `/voice settings**) and restart voice mode after changing it. Settings are local. Optional cues are sent as text metadata alongside the prompt, not as audio.
+
+| Feature                             | Supported models and limits                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Basic cleanup** (off by default)  | All recognizers: language-neutral cleanup removes explicit markers like `[inaudible]` and collapses extreme exact decoder loops. Enable **English only** if you speak English; it also removes `um`/`uh` and simple written stutters, adds basic initial casing and terminal punctuation, and converts simple spoken quantities such as `twenty-one seconds` and `five percent`. This is not a general grammar, spell-checking, punctuation or gibberish model. Dictation skips the casing/punctuation step. |
+| **Vocabulary replacements**         | All recognizers: one literal `heard phrase => replacement` per line, such as `row vo => Rovo`. Case-insensitive, whole-phrase matches, longest first. Works in chat and settings dictation.                                                                                                                                                                                                                                                                                                                  |
+| **Turn stitching**                  | All recognizers: choose a 500 ms (default), 900 ms, or 1,300 ms preset, or enter a custom delay from 100 to 5,000 ms (e.g. 200 ms). Relay rounds up to the next 20 ms audio frame when needed. Shorter delays end turns sooner but may split speech at natural pauses. Already sent turns are never merged. For stronger native English punctuation and number formatting, try Parakeet Unified.                                                                                                             |
+| **Speaker attribution and merging** | Only a manually registered, supported Nemotron 3.5 Transcribe checkpoint: merge adjacent segments with the same model-assigned speaker label within one clip. Labels are not identities and do not filter out other people. The default-listed Nemotron Speech Streaming checkpoint does not provide this in Relay.                                                                                                                                                                                          |
+| **Acoustic cues** (off by default)  | All recognizers: approximate clip duration and mic level. Sherpa Parakeet exports that supply token log scores can also send the raw mean log score, not a confidence percentage. Nemotron 3.5 Transcribe can report style and event tags in **Style and event tags** mode, which is separate from speaker attribution. Relay does not infer emotion or confidence for other models.                                                                                                                         |
+
+To review speech before sending it, set **Auto-submit transcripts** to **Off** in `/voice settings`, or run `/voice auto-submit off`. After each pause, Relay appends the cleaned transcript to the current prompt draft without interrupting the agent or sending anything. Edit it or add more speech, then press Enter to send. Spoken replies still follow their own setting. Run `/voice auto-submit on` to restore automatic sending; no voice restart is needed.
+
+While configuring `/voice`, speech does not go to chat. With voice mode on and the mic unmuted, speak into an open voice settings text field to insert dictation at its cursor. In pickers and other non-text steps, Relay ignores speech. Submit the field yourself when it is ready.
+
+Speaker, synthesis checkpoint, language, speed, and delivery changes apply to the next sentence Relay starts generating, without restarting voice mode. Relay can prepare one sentence ahead during playback, so an already-generated sentence may still use the previous settings. Switching between Base and CustomVoice, or changing size, can require loading a different checkpoint. Speaker previews temporarily pause microphone input and skip any current or queued reply audio to prevent feedback. The text reply stays in chat. Custom drafts use the 1.7B VoiceDesign checkpoint; cancellation or dismissal discards the draft. Use `/voice cancel-design` to stop generation.
+
+`/voice on` begins loading the selected synthesis checkpoint in the background while the microphone starts, if spoken replies are enabled. Relay keeps one local Qwen worker loaded during voice mode and releases it on `/voice off`. If barge-in cuts off active synthesis (rather than already-playing audio), Relay stops that worker and reloads the checkpoint for the next reply. First use may still require downloading the checkpoint.
+
+While voice mode is on, `/voice replies` toggles spoken replies (`/voice replies on` or `off` also work). With replies enabled, Relay also reads aloud responses to typed prompts in the active voice thread. Turning replies off stops current and queued audio without cancelling the agent. `/voice mute` toggles software microphone mute (`/voice mute on` or `off`); typed prompts and playback still work. Mute discards microphone input inside Relay but keeps the capture device open. It resets when voice mode restarts; the spoken-replies preference is saved. With barge-in enabled, speaking interrupts both typed and spoken turns and drops their queued audio. The new utterance is sent after the interrupted ACP request settles.
+
+Use `/voice mic` to select an input instead of the macOS default. While listening, `Mic level / trigger dBFS` shows the recent input level and speech threshold. If speaking does not cross the trigger, check the selected mic or try `/voice sensitivity -45`. Restart voice after changing these settings. Relay needs sustained speech above the trigger to detect a turn, and warns if a continuous utterance exceeds the 12-second capture limit. Use shorter phrases to avoid losing the end of an utterance.
+
+If `Reply interrupted by mic` appears without you speaking, try headphones or `/voice barge-in off`, then restart voice. With barge-in off, speech detected while Relay is waiting for or playing a reply is ignored; the mic resumes accepting speech when the reply finishes. Turn barge-in back on with `/voice barge-in on`.
+
+Noise reduction can help with steady background noise like a fan if FFmpeg includes `afftdn`. It does not cancel speaker echo, isolate your voice from nearby speakers, or reliably remove sudden sounds. A close-talk headset or directional mic can reduce pickup; use `/voice mute` when you only want to listen. Raising the speech threshold can ignore quieter sounds but cannot tell speakers apart. Finalized utterances are written to a private temporary WAV for decoding and deleted afterward; an unclean exit can leave a file behind. Keep utterances under 12 seconds; longer uninterrupted input is truncated.
+
+From a source checkout, use `bash scripts/pinned-bun.sh run scripts/voice.ts --help` for standalone voice options such as `--model-dir`, `--agent`, `--sherpa`, `--mic`, `--threshold`, `--reduce-noise`, `--speaker`, `--speed`, and `--tone` (or `--custom-tone`). Use `--input /path/to/recording.wav` to exercise the same detection path without a live microphone. The standalone runner declines approval and input requests; use the TUI if you need to respond to them.
+
 ## Logging
 
 ```toml

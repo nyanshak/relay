@@ -1,4 +1,5 @@
 import type { RelayPluginFactory } from "../types";
+import { voicePlugin } from "./voice";
 
 export interface BundledRelayPlugin {
   readonly id: string;
@@ -9,4 +10,12 @@ export interface BundledRelayPlugin {
   readonly author?: string;
 }
 
-export const BUNDLED_RELAY_PLUGINS: readonly BundledRelayPlugin[] = [];
+export const BUNDLED_RELAY_PLUGINS: readonly BundledRelayPlugin[] = [
+  {
+    id: "voice",
+    name: "Voice",
+    script: "voice.ts",
+    factory: voicePlugin,
+    description: "Local terminal voice chat on macOS",
+  },
+];

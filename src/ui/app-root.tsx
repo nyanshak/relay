@@ -1966,6 +1966,11 @@ export function App(props: AppProps) {
         prompt: async (text, promptOptions) =>
           submitPromptToAgent(text, contextValue as ReturnType<typeof useApp>, "in-place", {
             source: "plugin",
+            queueIfBusy: promptOptions?.queueIfBusy,
+            waitForTurn: promptOptions?.waitForTurn,
+            onDispatch: promptOptions?.onDispatch,
+            systemReminders: promptOptions?.systemReminders,
+            signal: promptOptions?.signal,
             ...(promptOptions?.targetThreadId ? { targetThreadId: promptOptions.targetThreadId } : {}),
             ...(promptOptions?.display?.kind === "skill"
               ? {
@@ -1976,8 +1981,11 @@ export function App(props: AppProps) {
                 }
               : {}),
           }),
-        cancel: async () => {
-          await interruptAcpPrompt(contextValue as ReturnType<typeof useApp>, "await-cancel");
+        cancel: async (options) => {
+          await interruptAcpPrompt(
+            contextValue as ReturnType<typeof useApp>,
+            options?.waitForTurn ? "await-turn" : "await-cancel",
+          );
         },
         restart: async () => {
           const thread = currentThread(contextValue as ReturnType<typeof useApp>);
@@ -2131,7 +2139,15 @@ export function App(props: AppProps) {
         open: openPluginDiffOverlay,
         clearPlugin: clearPluginDiffOverlay,
       },
-      dialogs: pluginDialogs,
+      dialogs: {
+        ...pluginDialogs,
+        dialogTextTarget(plugin) {
+          const inputOwner = _composerInputOwner?.();
+          if (!inputOwner || inputOwner === "composer") return undefined;
+          if (inputOwner !== "plugin") return null;
+          return pluginDialogs.dialogTextTarget(plugin) ?? null;
+        },
+      },
     });
   const initialPluginRunner = createPluginRunner();
   const [pluginRunner, setPluginRunner] = createSignal<PluginRunner | null>(initialPluginRunner);

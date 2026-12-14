@@ -30,6 +30,14 @@ Relay is ACP-first: agents own execution, and Relay owns the terminal/web experi
 - Browse, edit, reorder, steer, or delete prompts queued while the agent is running; pause and resume queue draining when needed.
 - Terminal and sound notifications for completions, errors, permissions, and input requests.
 
+## Voice chat (macOS)
+
+Use `/voice on` in a terminal thread on Apple Silicon to talk to your ACP agent. Use `/voice off` to stop; switching threads also stops capture. Speech recognition and Qwen3-TTS run locally. Supported streaming recognizers show partial transcripts in the prompt as you speak. By default Relay sends the final transcript after a pause. Turn **Auto-submit transcripts** off to edit it as a draft before sending. With spoken replies enabled, Relay reads replies to both voice and typed prompts.
+
+When Relay detects speech over a reply, it stops playback, discards unplayed audio, and requests cancellation of the current voice turn. The next voice turn tells the agent which sentence-length chunks finished playing; a partially played sentence is not counted. This is conservative playback tracking, not proof of what reached your ears. Relay does not edit the text transcript or truncate the agent’s ACP session history; ACP has no portable history-rewrite operation. A new turn waits for the agent to settle the cancelled turn.
+
+The voice status shows the STT and TTS models, and `/voice models` manages recognition models. Use headphones: Relay cannot cancel speaker echo or isolate nearby voices, so other speech can be picked up as an utterance. See [Voice configuration](configuration.md#voice-macos) for setup, model choices, and optional noise reduction.
+
 ## Prompt editor
 
 - Slash command autocomplete and agent/plugin command discovery.
